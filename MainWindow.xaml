@@ -1,0 +1,316 @@
+<Window x:Class="AuroraCDPlayer.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:models="clr-namespace:AuroraCDPlayer.Models"
+        Title="Aurora CD Player" Width="1120" Height="720" MinWidth="920" MinHeight="600"
+        WindowStyle="None" ResizeMode="CanResizeWithGrip" Background="#0E0B14"
+        AllowsTransparency="False" Loaded="Window_Loaded" Closing="Window_Closing" StateChanged="Window_StateChanged">
+    <Window.Resources>
+        <LinearGradientBrush x:Key="WindowGradient" StartPoint="0,0" EndPoint="1,1">
+            <GradientStop Color="#17121F" Offset="0"/>
+            <GradientStop Color="#0D0A12" Offset="0.58"/>
+            <GradientStop Color="#15101D" Offset="1"/>
+        </LinearGradientBrush>
+
+        <Style x:Key="WindowButton" TargetType="Button">
+            <Setter Property="Width" Value="38"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="Foreground" Value="#AAA3B8"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Margin" Value="2,0"/>
+            <Setter Property="FontFamily" Value="Segoe Fluent Icons"/>
+            <Setter Property="FontSize" Value="10"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="7">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="#302A39"/><Setter Property="Foreground" Value="#FFFFFF"/></Trigger>
+                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Surface" Property="Background" Value="#41384D"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="CloseWindowButton" TargetType="Button" BasedOn="{StaticResource WindowButton}">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="7">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="#C42B3A"/><Setter Property="Foreground" Value="White"/></Trigger>
+                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Surface" Property="Background" Value="#9B1C28"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="TrackList" TargetType="ListView">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
+            <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Auto"/>
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ListViewItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                        <Setter Property="Padding" Value="0"/>
+                        <Setter Property="Margin" Value="0,2"/>
+                        <Setter Property="Background" Value="Transparent"/>
+                        <Setter Property="BorderThickness" Value="0"/>
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="ListViewItem">
+                                    <Border x:Name="Surface" Background="{TemplateBinding Background}" CornerRadius="12" Padding="14,10">
+                                        <ContentPresenter/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="#211B2A"/></Trigger>
+                                        <Trigger Property="IsSelected" Value="True"><Setter TargetName="Surface" Property="Background" Value="#2B233A"/></Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <DataTemplate DataType="{x:Type models:TrackInfo}">
+            <Grid Height="48">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="42"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="120"/>
+                    <ColumnDefinition Width="58"/>
+                </Grid.ColumnDefinitions>
+                <Grid Grid.Column="0" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding NumberText}" Foreground="#6F687D" FontSize="12" HorizontalAlignment="Center"/>
+                    <TextBlock Text="&#xE768;" FontFamily="Segoe Fluent Icons" Foreground="{StaticResource AccentBrightBrush}" FontSize="14" HorizontalAlignment="Center">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers><DataTrigger Binding="{Binding IsPlaying}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                </Grid>
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding Title}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock Text="{Binding Subtitle}" Foreground="{StaticResource MutedTextBrush}" FontSize="11" Margin="0,3,0,0"/>
+                </StackPanel>
+                <TextBlock Grid.Column="2" Text="{Binding Artist}" Foreground="#AAA3B9" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Grid.Column="3" Text="{Binding DurationText}" Foreground="#766F84" FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+            </Grid>
+        </DataTemplate>
+    </Window.Resources>
+
+    <Border Background="{StaticResource WindowGradient}" BorderBrush="#30283B" BorderThickness="1">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="54"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="154"/>
+            </Grid.RowDefinitions>
+
+            <!-- Title bar -->
+            <Grid x:Name="TitleBar" Grid.Row="0" Background="Transparent" MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal" Margin="22,0,0,0" VerticalAlignment="Center">
+                    <Border Width="27" Height="27" CornerRadius="8" Background="{StaticResource AccentBrush}">
+                        <TextBlock Text="&#xE958;" FontFamily="Segoe Fluent Icons" Foreground="#130E1B" FontSize="14" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <TextBlock Text="A U R O R A" FontSize="13" FontWeight="Bold" Margin="11,0,0,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="C D  P L A Y E R" Foreground="#6D6679" FontSize="10" FontWeight="SemiBold" Margin="10,2,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+                <Border Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0" Padding="2"
+                        Background="#120F18" BorderBrush="#272130" BorderThickness="1" CornerRadius="10">
+                    <StackPanel Orientation="Horizontal">
+                        <Button x:Name="MinimizeButton" Style="{StaticResource WindowButton}" Click="Minimize_Click"
+                                Background="#28251D" BorderBrush="#50472B" Foreground="#E7C96F"
+                                ToolTip="Minimize" AutomationProperties.Name="Minimize window">
+                            <Viewbox Width="16" Height="16" IsHitTestVisible="False">
+                                <Canvas Width="16" Height="16">
+                                    <Path x:Name="MinimizeGlyph" Data="M 3,11.5 L 13,11.5" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                                </Canvas>
+                            </Viewbox>
+                        </Button>
+                        <Button x:Name="MaximizeButton" Style="{StaticResource WindowButton}" Click="Maximize_Click"
+                                Background="#242032" BorderBrush="#443B61" Foreground="#C5BAFF"
+                                ToolTip="Maximize or restore" AutomationProperties.Name="Maximize or restore window">
+                            <Viewbox Width="16" Height="16" IsHitTestVisible="False">
+                                <Canvas Width="16" Height="16">
+                                    <Path x:Name="MaximizeGlyph" Data="M 3.5,3.5 L 12.5,3.5 L 12.5,12.5 L 3.5,12.5 Z"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" StrokeLineJoin="Round"/>
+                                </Canvas>
+                            </Viewbox>
+                        </Button>
+                        <Button x:Name="CloseWindowButton" Style="{StaticResource CloseWindowButton}" Click="Close_Click"
+                                Background="#301C24" BorderBrush="#59303E" Foreground="#F3A3B4"
+                                ToolTip="Close" AutomationProperties.Name="Close window">
+                            <Viewbox Width="16" Height="16" IsHitTestVisible="False">
+                                <Canvas Width="16" Height="16">
+                                    <Path x:Name="CloseGlyph" Data="M 4,4 L 12,12 M 12,4 L 4,12"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                                </Canvas>
+                            </Viewbox>
+                        </Button>
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- Main content -->
+            <Grid Grid.Row="1" Margin="24,8,24,14">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="320"/>
+                    <ColumnDefinition Width="24"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- Now playing -->
+                <Border Grid.Column="0" CornerRadius="24" Background="#15111D" BorderBrush="#2B2435" BorderThickness="1" Padding="28">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock Text="N O W  P L A Y I N G" Foreground="#777083" FontSize="10" FontWeight="Bold"/>
+
+                        <Grid Grid.Row="1" VerticalAlignment="Center" HorizontalAlignment="Center" Width="218" Height="218">
+                            <Ellipse Fill="#08070B">
+                                <Ellipse.Effect><DropShadowEffect Color="#000000" BlurRadius="34" ShadowDepth="14" Opacity="0.62"/></Ellipse.Effect>
+                            </Ellipse>
+                            <Ellipse Margin="5" Stroke="#302B39" StrokeThickness="1">
+                                <Ellipse.Fill>
+                                    <RadialGradientBrush GradientOrigin="0.35,0.28">
+                                        <GradientStop Color="#332A42" Offset="0"/>
+                                        <GradientStop Color="#100E15" Offset="0.22"/>
+                                        <GradientStop Color="#211A2D" Offset="0.58"/>
+                                        <GradientStop Color="#08070A" Offset="1"/>
+                                    </RadialGradientBrush>
+                                </Ellipse.Fill>
+                            </Ellipse>
+                            <Ellipse Margin="22" Stroke="#5A5069" StrokeThickness="0.7" Opacity="0.7"/>
+                            <Ellipse Margin="33" Stroke="#382F44" StrokeThickness="1"/>
+                            <Ellipse Margin="47" Stroke="#554961" StrokeThickness="0.6"/>
+                            <Ellipse Margin="62" Stroke="#392F46" StrokeThickness="1"/>
+                            <Ellipse Margin="76" Stroke="#4A3D58" StrokeThickness="0.7"/>
+                            <Ellipse Width="74" Height="74" Fill="#6F60A0">
+                                <Ellipse.Effect><DropShadowEffect Color="#8B7CFF" BlurRadius="28" ShadowDepth="0" Opacity="0.35"/></Ellipse.Effect>
+                            </Ellipse>
+                            <Ellipse Width="60" Height="60" Fill="#9D90D3"/>
+                            <Ellipse Width="19" Height="19" Fill="#0B0910"/>
+                            <Ellipse Width="6" Height="6" Fill="#2F2938"/>
+                        </Grid>
+
+                        <StackPanel Grid.Row="2">
+                            <TextBlock x:Name="NowTitle" Text="Nothing playing" FontSize="21" FontWeight="SemiBold" TextAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                            <TextBlock x:Name="NowArtist" Text="Open files or load an audio CD" Foreground="{StaticResource MutedTextBrush}" FontSize="12" TextAlignment="Center" Margin="0,7,0,0" TextTrimming="CharacterEllipsis"/>
+                            <Border Margin="0,18,0,0" Height="28" Padding="11,0" HorizontalAlignment="Center" CornerRadius="14" Background="#241E2E">
+                                <TextBlock x:Name="SourceBadge" Text="R E A D Y" Foreground="{StaticResource AccentBrightBrush}" FontSize="9" FontWeight="Bold" VerticalAlignment="Center"/>
+                            </Border>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+
+                <!-- Library -->
+                <Grid Grid.Column="2">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <TextBlock x:Name="LibraryTitle" Text="Your music" FontSize="26" FontWeight="SemiBold"/>
+                            <TextBlock x:Name="LibrarySubtitle" Text="WAV  ·  MP3  ·  FLAC  ·  AUDIO CD" Foreground="{StaticResource MutedTextBrush}" FontSize="11" FontWeight="SemiBold" Margin="0,6,0,0"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="AddMusicButton" Style="{StaticResource PillButton}" Content="＋  Add music" Click="AddMusic_Click" Margin="0,0,8,0"/>
+                            <ComboBox x:Name="CdDrivePicker" Style="{StaticResource DrivePicker}" Margin="0,0,8,0" ToolTip="Optical drive" SelectionChanged="CdDrivePicker_SelectionChanged"/>
+                            <Button x:Name="LoadCdButton" Style="{StaticResource PillButton}" Content="↻  Load CD" Click="LoadCd_Click"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Grid.Row="1" Margin="0,22,0,7">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="42"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="120"/>
+                            <ColumnDefinition Width="58"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="#" Foreground="#615A6C" FontSize="10" HorizontalAlignment="Center"/>
+                        <TextBlock Grid.Column="1" Text="T I T L E" Foreground="#615A6C" FontSize="10" FontWeight="Bold"/>
+                        <TextBlock Grid.Column="2" Text="ARTIST / SOURCE" Foreground="#615A6C" FontSize="10" FontWeight="Bold"/>
+                        <TextBlock Grid.Column="3" Text="T I M E" Foreground="#615A6C" FontSize="10" FontWeight="Bold" HorizontalAlignment="Right"/>
+                    </Grid>
+
+                    <Grid Grid.Row="2">
+                        <ListView x:Name="TrackList" Style="{StaticResource TrackList}" MouseDoubleClick="TrackList_MouseDoubleClick" SelectionChanged="TrackList_SelectionChanged"/>
+                        <StackPanel x:Name="EmptyState" HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <TextBlock Text="&#xE8D6;" FontFamily="Segoe Fluent Icons" Foreground="#504759" FontSize="38" HorizontalAlignment="Center"/>
+                            <TextBlock Text="Your track list is empty" Foreground="#8B8497" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,15,0,0"/>
+                            <TextBlock Text="Add audio files or insert a music CD" Foreground="#5D5668" FontSize="11" HorizontalAlignment="Center" Margin="0,5,0,0"/>
+                        </StackPanel>
+                    </Grid>
+                </Grid>
+            </Grid>
+
+            <!-- Transport -->
+            <Border Grid.Row="2" Margin="24,0,24,12" CornerRadius="20" Background="#17131F" BorderBrush="#2C2535" BorderThickness="1" Padding="22,14">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="230"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="230"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock x:Name="FooterTitle" Text="Aurora is ready" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock x:Name="StatusText" Text="Choose music to begin" Foreground="{StaticResource MutedTextBrush}" FontSize="11" Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+
+                    <Grid Grid.Column="1" Margin="30,0">
+                        <Grid.RowDefinitions><RowDefinition Height="68"/><RowDefinition Height="32"/></Grid.RowDefinitions>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <Button x:Name="PreviousButton" Style="{StaticResource TransportStepButton}" Content="⏮" Click="Previous_Click" Margin="0,0,14,0" ToolTip="Previous track" AutomationProperties.Name="Previous track"/>
+                            <Button x:Name="PlayPauseButton" Style="{StaticResource PlayButton}" Content="▶" Click="PlayPause_Click" ToolTip="Play" AutomationProperties.Name="Play or pause"/>
+                            <Button x:Name="NextButton" Style="{StaticResource TransportStepButton}" Content="⏭" Click="Next_Click" Margin="14,0,0,0" ToolTip="Next track" AutomationProperties.Name="Next track"/>
+                        </StackPanel>
+                        <Grid Grid.Row="1">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="42"/><ColumnDefinition Width="*"/><ColumnDefinition Width="42"/></Grid.ColumnDefinitions>
+                            <TextBlock x:Name="ElapsedText" Text="0:00" Foreground="#716A7E" FontSize="10" VerticalAlignment="Center"/>
+                            <Slider x:Name="ProgressSlider" Grid.Column="1" Minimum="0" Maximum="1" Value="0" PreviewMouseDown="ProgressSlider_PreviewMouseDown" PreviewMouseUp="ProgressSlider_PreviewMouseUp" LostMouseCapture="ProgressSlider_LostMouseCapture"/>
+                            <TextBlock x:Name="DurationText" Grid.Column="2" Text="0:00" Foreground="#716A7E" FontSize="10" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                        </Grid>
+                    </Grid>
+
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                        <Button x:Name="EjectButton" Style="{StaticResource EjectTransportButton}" Content="⏏" Click="Eject_Click" ToolTip="Eject CD" Margin="0,0,16,0" AutomationProperties.Name="Eject CD"/>
+                        <TextBlock x:Name="VolumeIcon" Text="&#xE995;" FontFamily="Segoe Fluent Icons" Foreground="#8E879A" FontSize="14" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                        <Slider x:Name="VolumeSlider" Width="112" Minimum="0" Maximum="1" Value="0.8" ValueChanged="VolumeSlider_ValueChanged" ToolTip="Player volume"/>
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Grid>
+    </Border>
+</Window>
