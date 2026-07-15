@@ -24,6 +24,9 @@ public partial class MainWindow : Window
     private const double CdEndOfTrackToleranceSeconds = 2;
 
     private readonly ObservableCollection<TrackInfo> _tracks = new();
+
+    /// <summary>Indices into <see cref="_tracks"/> that playback will visit, in order.</summary>
+    private readonly List<int> _playQueue = new();
     private readonly AudioPlayerService _audioPlayer = new();
     private CdDriveService _cdPlayer = new();
     private readonly DispatcherTimer _timer;
@@ -37,10 +40,15 @@ public partial class MainWindow : Window
     private bool _isDetectingCd;
     private bool _isClosing;
     private bool _isCdVolumeMode;
+    private int _queuePosition = -1;
+    private bool _isSelectionQueue;
     private TimeSpan? _lastCdPosition;
     private bool _cdMotionSeen;
     private int _cdStalledTicks;
     private bool _cdEnded;
+    private int _cdRequestedTrack;
+    private bool _cdTrackConfirmed;
+    private bool _cdBounded;
     private string? _loadedCdRoot;
     private long _operationGeneration;
     private long _volumeGeneration;
@@ -219,7 +227,11 @@ public partial class MainWindow : Window
         if (_currentIndex < 0)
         {
             var index = TrackList.SelectedIndex >= 0 ? TrackList.SelectedIndex : 0;
-            if (_tracks.Count > index) PlayTrack(index);
+            if (_tracks.Count > index)
+            {
+                UseFullQueue(index);
+                PlayQueuePosition(index);
+            }
             return;
         }
 
@@ -247,6 +259,8 @@ public partial class MainWindow : Window
                 // The position stands still while the drive spins back up. Without a
                 // fresh baseline, resuming near the end of a track reads as a stall.
                 ResetCdPlaybackWatch();
+                // An unbounded play may have rolled on since the last explicit request.
+                _cdRequestedTrack = current.Number;
                 _cdPlayer.Resume();
             }
             else
@@ -263,14 +277,15 @@ public partial class MainWindow : Window
         if (_tracks.Count == 0) return;
         if (_currentIndex < 0)
         {
-            PlayTrack(0);
+            UseFullQueue(0);
+            PlayQueuePosition(0);
             return;
         }
 
         // The timer keeps the slider at the elapsed time, so it answers "how far into
         // this track are we" without another round-trip to the drive.
-        var restartCurrent = _currentIndex == 0 || ProgressSlider.Value > RestartThresholdSeconds;
-        PlayTrack(restartCurrent ? _currentIndex : _currentIndex - 1);
+        var restartCurrent = _queuePosition <= 0 || ProgressSlider.Value > RestartThresholdSeconds;
+        PlayQueuePosition(restartCurrent ? _queuePosition : _queuePosition - 1);
     }
 
     private void Next_Click(object sender, RoutedEventArgs e) => PlayNext();
@@ -278,14 +293,96 @@ public partial class MainWindow : Window
     private void PlayNext()
     {
         if (_tracks.Count == 0) return;
-        if (_currentIndex < 0) PlayTrack(0);
-        else if (_currentIndex + 1 < _tracks.Count) PlayTrack(_currentIndex + 1);
+        if (_currentIndex < 0)
+        {
+            UseFullQueue(0);
+            PlayQueuePosition(0);
+            return;
+        }
+        AdvanceQueue();
+    }
+
+    private void PlaySelected_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = TrackList.SelectedItems
+            .OfType<TrackInfo>()
+            .Select(track => _tracks.IndexOf(track))
+            .Where(index => index >= 0)
+            .OrderBy(index => index)
+            .ToList();
+        if (selected.Count == 0) return;
+
+        _playQueue.Clear();
+        _playQueue.AddRange(selected);
+        _isSelectionQueue = true;
+        _queuePosition = 0;
+        PlayTrack(_playQueue[0]);
+
+        // PlayTrack rewrites the footer for the track, so the mode is announced after.
+        SetStatus($"Playing {selected.Count} selected track{(selected.Count == 1 ? string.Empty : "s")}",
+                  "Next and Previous stay within the selection");
+    }
+
+    /// <summary>Rebuilds the queue as the whole list, leaving selection playback.</summary>
+    private void UseFullQueue(int startIndex)
+    {
+        _playQueue.Clear();
+        for (var index = 0; index < _tracks.Count; index++) _playQueue.Add(index);
+        _isSelectionQueue = false;
+        _queuePosition = startIndex;
+    }
+
+    private void PlayQueuePosition(int queuePosition, TimeSpan? position = null)
+    {
+        if (queuePosition < 0 || queuePosition >= _playQueue.Count) return;
+        _queuePosition = queuePosition;
+        PlayTrack(_playQueue[queuePosition], position);
+    }
+
+    /// <summary>Plays the next queued track; false once the queue is exhausted.</summary>
+    private bool AdvanceQueue()
+    {
+        if (_queuePosition < 0 || _queuePosition + 1 >= _playQueue.Count) return false;
+        PlayQueuePosition(_queuePosition + 1);
+        return true;
+    }
+
+    /// <summary>
+    /// True when everything still queued is simply the rest of the disc in order. That
+    /// is the drive's own gapless path - one unbounded play and it runs to the end by
+    /// itself - so only a selection that actually skips tracks needs bounding.
+    /// </summary>
+    private bool QueueRunsToEndOfDisc()
+    {
+        if (_queuePosition < 0 || _playQueue.Count == 0) return true;
+        if (_playQueue[^1] != _tracks.Count - 1) return false;
+
+        for (var position = _queuePosition; position + 1 < _playQueue.Count; position++)
+        {
+            var current = _playQueue[position];
+            var next = _playQueue[position + 1];
+            // Both must run on: the list order, and the disc's own track numbering,
+            // which skips any data tracks that were filtered out of the list.
+            if (next != current + 1) return false;
+            if (_tracks[next].Number != _tracks[current].Number + 1) return false;
+        }
+
+        return true;
     }
 
     private void PlayTrack(int index, TimeSpan? position = null)
     {
         if (index < 0 || index >= _tracks.Count) return;
         var track = _tracks[index];
+
+        // Keep the cursor on whatever is actually being played. A track outside the
+        // queue means the user stepped out of a selection.
+        if (_queuePosition < 0 || _queuePosition >= _playQueue.Count || _playQueue[_queuePosition] != index)
+        {
+            var found = _playQueue.IndexOf(index);
+            if (found >= 0) _queuePosition = found;
+            else UseFullQueue(index);
+        }
 
         try
         {
@@ -303,7 +400,12 @@ public partial class MainWindow : Window
                 _audioPlayer.Stop();
                 SetLocalVolumeMode(false);
                 ResetCdPlaybackWatch();
-                _cdPlayer.PlayTrack(track.Number, position);
+                // Bound the play only when the queue would otherwise run on past what
+                // was selected; a full run to the end of the disc stays gapless.
+                var stopBefore = QueueRunsToEndOfDisc() ? (int?)null : track.Number + 1;
+                _cdRequestedTrack = track.Number;
+                _cdBounded = stopBefore is not null;
+                _cdPlayer.PlayTrack(track.Number, position, stopBefore);
                 QueueProcessSessionVolume(VolumeSlider.Value, expectCdMode: true);
             }
 
@@ -323,7 +425,9 @@ public partial class MainWindow : Window
         _currentIndex = index;
         var track = _tracks[index];
         track.IsPlaying = true;
-        TrackList.SelectedIndex = index;
+        // Moving the selection would destroy the very multi-selection being played, so
+        // during selection playback the row's own playing marker carries the cue.
+        if (!_isSelectionQueue) TrackList.SelectedIndex = index;
         TrackList.ScrollIntoView(track);
 
         NowTitle.Text = track.Title;
@@ -355,19 +459,42 @@ public partial class MainWindow : Window
         if (_cdEnded) return;
 
         var status = _cdPlayer.GetPlaybackStatus();
-        if (status.Track > 0 && status.Track != current.Number)
+
+        // Until the drive actually reaches the track it was asked for, the track it
+        // reports is still the previous one and must not be acted on.
+        if (!_cdTrackConfirmed)
+        {
+            if (status.Track != _cdRequestedTrack)
+            {
+                UpdatePlayButton(status.IsPlaying);
+                return;
+            }
+            _cdTrackConfirmed = true;
+        }
+
+        // An unbounded play runs on through the disc on its own; follow where it went.
+        if (!_cdBounded && status.Track > 0 && status.Track != current.Number)
         {
             var newIndex = FindTrackIndex(status.Track);
             if (newIndex >= 0)
             {
+                _cdRequestedTrack = status.Track;
+                var queued = _playQueue.IndexOf(newIndex);
+                if (queued >= 0) _queuePosition = queued;
                 SetCurrentTrack(newIndex);
                 current = _tracks[_currentIndex];
             }
         }
 
-        if (IsCdPlaybackFinished(status, current))
+        // A bounded play overshoots by a few frames and parks just inside the following
+        // track, so the reported track passing the requested one ends the segment.
+        var segmentEnded = (_cdBounded && status.Track != _cdRequestedTrack) ||
+                           IsCdPlaybackFinished(status, current);
+
+        if (segmentEnded)
         {
-            HandleCdPlaybackEnded();
+            if (AdvanceQueue()) return;
+            HandlePlaybackComplete();
             return;
         }
 
@@ -410,6 +537,7 @@ public partial class MainWindow : Window
         _cdMotionSeen = false;
         _cdStalledTicks = 0;
         _cdEnded = false;
+        _cdTrackConfirmed = false;
     }
 
     private int FindTrackIndex(int trackNumber)
@@ -479,11 +607,16 @@ public partial class MainWindow : Window
 
     private void TrackList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        if (TrackList.SelectedIndex >= 0) PlayTrack(TrackList.SelectedIndex);
+        if (TrackList.SelectedIndex < 0) return;
+        // Double-click means "play from here through the album", which leaves selection
+        // playback behind.
+        UseFullQueue(TrackList.SelectedIndex);
+        PlayQueuePosition(_queuePosition);
     }
 
     private void TrackList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        PlaySelectedButton.IsEnabled = !_isLibraryBusy && !_isClosing && TrackList.SelectedItems.Count > 0;
         if (_currentIndex >= 0 || TrackList.SelectedItem is not TrackInfo track) return;
         FooterTitle.Text = track.Title;
         StatusText.Text = "Double-click to play";
@@ -501,6 +634,9 @@ public partial class MainWindow : Window
         _cdPlayer.Stop();
         ResetCdPlaybackWatch();
         if (_currentIndex >= 0 && _currentIndex < _tracks.Count) _tracks[_currentIndex].IsPlaying = false;
+        _playQueue.Clear();
+        _queuePosition = -1;
+        _isSelectionQueue = false;
         _currentIndex = -1;
         ProgressSlider.Value = 0;
         ElapsedText.Text = "0:00";
@@ -511,28 +647,25 @@ public partial class MainWindow : Window
     {
         if (_currentIndex < 0 || _currentIndex >= _tracks.Count) return;
         if (_tracks[_currentIndex].Source != TrackSource.File) return;
-
-        if (_currentIndex + 1 < _tracks.Count)
-        {
-            PlayTrack(_currentIndex + 1);
-            return;
-        }
-
-        _tracks[_currentIndex].IsPlaying = false;
-        ProgressSlider.Value = ProgressSlider.Maximum;
-        ElapsedText.Text = DurationText.Text;
-        SetStatus("Playlist complete", "Press play to replay the final track");
-        UpdatePlayButton();
+        if (AdvanceQueue()) return;
+        HandlePlaybackComplete();
     }
 
-    private void HandleCdPlaybackEnded()
+    /// <summary>Called once the queue is exhausted, for either source.</summary>
+    private void HandlePlaybackComplete()
     {
+        var wasCd = _currentIndex >= 0 && _currentIndex < _tracks.Count &&
+                    _tracks[_currentIndex].Source == TrackSource.CompactDisc;
+
         ResetCdPlaybackWatch();
-        _cdEnded = true;
+        // A finished disc keeps claiming to play, so the UI has to remember otherwise.
+        if (wasCd) _cdEnded = true;
+
         if (_currentIndex >= 0 && _currentIndex < _tracks.Count) _tracks[_currentIndex].IsPlaying = false;
         if (!_isSeeking) ProgressSlider.Value = ProgressSlider.Maximum;
         ElapsedText.Text = DurationText.Text;
-        SetStatus("Disc complete", "Press play to replay the final track");
+        SetStatus(_isSelectionQueue ? "Selection complete" : wasCd ? "Disc complete" : "Playlist complete",
+                  "Press play to replay the final track");
         UpdatePlayButton();
     }
 
@@ -694,6 +827,7 @@ public partial class MainWindow : Window
         LoadCdButton.IsEnabled = enabled;
         CdDrivePicker.IsEnabled = enabled && CdDrivePicker.Items.Count > 0;
         EjectButton.IsEnabled = enabled && _isCdLoaded;
+        PlaySelectedButton.IsEnabled = enabled && TrackList.SelectedItems.Count > 0;
     }
 
     private bool IsAutoLoadRetryDue(string root) =>

@@ -26,6 +26,8 @@ public sealed class CdDriveService : IDisposable
     private bool _isPaused;
     private int _pausedTrack;
     private TimeSpan _pausedPosition;
+    private int _trackCount;
+    private int? _stopBeforeTrack;
     private bool _disposed;
 
     public CdDriveService()
@@ -132,6 +134,7 @@ public sealed class CdDriveService : IDisposable
 
             var count = ParseInteger(Query("status", "number of tracks"));
             if (count <= 0) throw new InvalidOperationException("No tracks were found on this disc.");
+            _trackCount = count;
 
             var cdText = ReadCdText(driveRoot);
             var tracks = new List<TrackInfo>(count);
@@ -172,15 +175,30 @@ public sealed class CdDriveService : IDisposable
         }
     }
 
-    public void PlayTrack(int trackNumber, TimeSpan? offset = null)
+    /// <param name="stopBeforeTrack">
+    /// The track to stop in front of, so a selection can play one track without running
+    /// on into the rest of the disc. Null - or a track past the last one - plays through
+    /// to the end of the disc, which is the drive's own gapless path.
+    /// </param>
+    public void PlayTrack(int trackNumber, TimeSpan? offset = null, int? stopBeforeTrack = null)
     {
         InvokeMci(() =>
         {
             EnsureOpen();
             _isPaused = false;
-            var start = ToTmsf(trackNumber, offset ?? TimeSpan.Zero);
-            Send($"play {_alias} from {start}");
+            _stopBeforeTrack = stopBeforeTrack <= _trackCount ? stopBeforeTrack : null;
+            PlayFromCore(trackNumber, offset ?? TimeSpan.Zero);
         });
+    }
+
+    private void PlayFromCore(int trackNumber, TimeSpan offset)
+    {
+        var start = ToTmsf(trackNumber, offset);
+        // A drive overshoots the end point by a few frames, so a bounded play parks just
+        // inside the following track rather than at the tail of this one.
+        Send(_stopBeforeTrack is null
+            ? $"play {_alias} from {start}"
+            : $"play {_alias} from {start} to {_stopBeforeTrack}:00:00:00");
     }
 
     public void Pause() => InvokeMci(() =>
@@ -198,9 +216,10 @@ public sealed class CdDriveService : IDisposable
     public void Resume() => InvokeMci(() =>
     {
         if (!_opened || !_isPaused) return;
-        var start = ToTmsf(_pausedTrack, _pausedPosition);
         _isPaused = false;
-        Send($"play {_alias} from {start}");
+        // Reuses the active end point, so resuming inside a selection does not let the
+        // disc run on past the track that was chosen.
+        PlayFromCore(_pausedTrack, _pausedPosition);
     });
 
     public void Stop() => InvokeMci(() =>
@@ -266,6 +285,8 @@ public sealed class CdDriveService : IDisposable
         mciSendString($"close {_alias}", null, 0, IntPtr.Zero);
         _opened = false;
         _isPaused = false;
+        _trackCount = 0;
+        _stopBeforeTrack = null;
         _driveRoot = null;
     }
 

@@ -248,6 +248,9 @@
                             <Button x:Name="AddMusicButton" Style="{StaticResource PillButton}" Content="＋  Add music" Click="AddMusic_Click" Margin="0,0,8,0"/>
                             <ComboBox x:Name="CdDrivePicker" Style="{StaticResource DrivePicker}" Margin="0,0,8,0" ToolTip="Optical drive" SelectionChanged="CdDrivePicker_SelectionChanged"/>
                             <Button x:Name="LoadCdButton" Style="{StaticResource PillButton}" Content="↻  Load CD" Click="LoadCd_Click"/>
+                            <Button x:Name="PlaySelectedButton" Style="{StaticResource PillButton}" Content="▶  Play selected" Click="PlaySelected_Click"
+                                    Margin="8,0,0,0" IsEnabled="False" ToolTip="Play only the selected tracks"
+                                    AutomationProperties.Name="Play selected tracks"/>
                         </StackPanel>
                     </Grid>
 
