@@ -21,9 +21,11 @@ DisableProgramGroupPage=yes
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 SetupIconFile=..\Assets\AuroraCDPlayer.ico
-; Reading a disc needs no elevation - the CD-Text IOCTL opens \\.\D: for read only, and
-; MCI plays without it - so install per-user and never show a UAC prompt.
-PrivilegesRequired=lowest
+; Install machine-wide into Program Files, which {autopf} only resolves to when setup is
+; elevated - with PrivilegesRequired=lowest it silently becomes %LOCALAPPDATA%\Programs
+; instead. This asks for UAC once, at install time; the player itself still runs
+; unelevated, since reading a disc needs no elevation.
+PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Reliable in-place upgrade: detect & close a running instance and don't auto-restart.
