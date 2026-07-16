@@ -204,6 +204,11 @@ public partial class MainWindow : Window
             _cdPlayer = candidate;
             previousPlayer.Dispose();
 
+            // Retires any lookup still in flight for the disc being replaced. It cannot be
+            // left to QueueAlbumLookup below, which does not run when the new disc has
+            // CD-Text of its own - the stale reply would then land on top of it.
+            _lookupGeneration++;
+
             _tracks.Clear();
             foreach (var track in disc.Tracks) _tracks.Add(track);
             _isCdLoaded = true;
