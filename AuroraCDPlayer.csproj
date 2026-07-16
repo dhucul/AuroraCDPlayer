@@ -7,7 +7,14 @@
     <Nullable>enable</Nullable>
     <AssemblyName>AuroraCDPlayer</AssemblyName>
     <RootNamespace>AuroraCDPlayer</RootNamespace>
+    <ApplicationIcon>Assets\AuroraCDPlayer.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Also embedded, so the window can set it for the taskbar: the borderless title bar
+         has no icon of its own, and ApplicationIcon only dresses the exe. -->
+    <Resource Include="Assets\AuroraCDPlayer.ico" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="NAudio" Version="2.2.1" />
