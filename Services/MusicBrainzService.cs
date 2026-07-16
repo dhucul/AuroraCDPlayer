@@ -1,0 +1,172 @@
+using System.Net.Http;
+using System.Net.NetworkInformation;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace AuroraCDPlayer.Services;
+
+/// <summary>
+/// Looks up disc and track titles on MusicBrainz for discs that carry no CD-Text.
+/// Every failure returns null: the disc already plays, and naming it is a bonus that
+/// must never hold up or break playback.
+/// </summary>
+public static class MusicBrainzService
+{
+    // MusicBrainz answers 403 without a User-Agent that identifies the application.
+    private const string UserAgent = "AuroraCDPlayer/1.0 ( https://github.com/dhucul/AuroraCDPlayer )";
+
+    /// <summary>Bounded so a black-holed connection cannot leave the lookup hanging.</summary>
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(8);
+
+    private static readonly HttpClient Http = CreateClient();
+
+    private static HttpClient CreateClient()
+    {
+        var client = new HttpClient { Timeout = RequestTimeout };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
+        return client;
+    }
+
+    /// <summary>
+    /// The MusicBrainz disc id: SHA-1 over the first and last track numbers and 100 frame
+    /// offsets as uppercase hex, then base64 with +/= swapped for ._- so it survives a URL.
+    /// Offset 0 is the lead-out; 1-99 are the tracks, zero-filled beyond the last.
+    /// </summary>
+    public static string ComputeDiscId(CdToc toc)
+    {
+        const int offsetCount = 99;
+        const int lbaToFrameOffset = 150;   // the 2-second pre-gap the offsets are measured from
+
+        var input = new StringBuilder(804);
+        input.Append($"{toc.FirstTrack:X2}");
+        input.Append($"{toc.LastTrack:X2}");
+        input.Append($"{toc.LeadOutOffset + lbaToFrameOffset:X8}");
+        for (var track = 1; track <= offsetCount; track++)
+            input.Append(track <= toc.TrackOffsets.Count
+                ? $"{toc.TrackOffsets[track - 1] + lbaToFrameOffset:X8}"
+                : "00000000");
+
+        var hash = SHA1.HashData(Encoding.ASCII.GetBytes(input.ToString()));
+        return Convert.ToBase64String(hash).Replace('+', '.').Replace('/', '_').Replace('=', '-');
+    }
+
+    /// <summary>
+    /// Returns null when offline, when the disc is unknown, or on any error - all of which
+    /// are ordinary outcomes here, not faults worth reporting as such.
+    /// </summary>
+    public static async Task<AlbumMetadata?> LookupAsync(CdToc toc)
+    {
+        // A cheap gate so an obviously disconnected machine never waits on DNS. It only
+        // proves an adapter is up, so the timeout above is what actually bounds the wait.
+        if (!NetworkInterface.GetIsNetworkAvailable()) return null;
+
+        var discId = ComputeDiscId(toc);
+        var url = $"https://musicbrainz.org/ws/2/discid/{discId}?fmt=json&inc=artist-credits+recordings";
+
+        try
+        {
+            using var response = await Http.GetAsync(url).ConfigureAwait(false);
+            // 404 is the normal answer for a disc nobody has submitted.
+            if (!response.IsSuccessStatusCode) return null;
+
+            var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            return Parse(body, discId);
+        }
+        catch (HttpRequestException)
+        {
+            // No route, DNS failure, TLS failure: offline in one form or another.
+            return null;
+        }
+        catch (TaskCanceledException)
+        {
+            // The timeout elapsed - a connection that accepted but never answered.
+            return null;
+        }
+        catch (JsonException)
+        {
+            // A captive portal answering with a login page rather than the API.
+            return null;
+        }
+    }
+
+    private static AlbumMetadata? Parse(string body, string discId)
+    {
+        using var json = JsonDocument.Parse(body);
+        if (!json.RootElement.TryGetProperty("releases", out var releases) ||
+            releases.GetArrayLength() == 0)
+            return null;
+
+        var release = releases[0];
+        var album = GetString(release, "title");
+        var artist = GetArtistCredit(release);
+
+        var tracks = new Dictionary<int, AlbumTrack>();
+        if (release.TryGetProperty("media", out var media))
+        {
+            foreach (var medium in media.EnumerateArray())
+            {
+                // A release can span several discs; take the one this disc actually is.
+                if (!MediumMatchesDisc(medium, discId)) continue;
+                ReadTracks(medium, tracks);
+                break;
+            }
+
+            // Single-disc releases sometimes omit the disc list; fall back to the only medium.
+            if (tracks.Count == 0 && media.GetArrayLength() == 1)
+                ReadTracks(media[0], tracks);
+        }
+
+        if (album is null && artist is null && tracks.Count == 0) return null;
+        return new AlbumMetadata(album, artist, tracks);
+    }
+
+    private static bool MediumMatchesDisc(JsonElement medium, string discId) =>
+        medium.TryGetProperty("discs", out var discs) &&
+        discs.EnumerateArray().Any(disc => GetString(disc, "id") == discId);
+
+    private static void ReadTracks(JsonElement medium, Dictionary<int, AlbumTrack> tracks)
+    {
+        if (!medium.TryGetProperty("tracks", out var list)) return;
+        foreach (var track in list.EnumerateArray())
+        {
+            if (!track.TryGetProperty("position", out var position) ||
+                position.ValueKind != JsonValueKind.Number)
+                continue;
+
+            var title = GetString(track, "title");
+            if (string.IsNullOrWhiteSpace(title)) continue;
+            tracks[position.GetInt32()] = new AlbumTrack(title, GetArtistCredit(track));
+        }
+    }
+
+    /// <summary>Joins the credit as printed ("A feat. B"), which is what a listener expects.</summary>
+    private static string? GetArtistCredit(JsonElement element)
+    {
+        if (!element.TryGetProperty("artist-credit", out var credits) ||
+            credits.ValueKind != JsonValueKind.Array || credits.GetArrayLength() == 0)
+            return null;
+
+        var builder = new StringBuilder();
+        foreach (var credit in credits.EnumerateArray())
+        {
+            builder.Append(GetString(credit, "name"));
+            builder.Append(GetString(credit, "joinphrase"));
+        }
+
+        var text = builder.ToString().Trim();
+        return string.IsNullOrWhiteSpace(text) ? null : text;
+    }
+
+    private static string? GetString(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+}
+
+public sealed record AlbumMetadata(
+    string? Album,
+    string? Artist,
+    IReadOnlyDictionary<int, AlbumTrack> Tracks);
+
+public sealed record AlbumTrack(string Title, string? Artist);

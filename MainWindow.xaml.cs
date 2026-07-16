@@ -53,6 +53,7 @@ public partial class MainWindow : Window
     private string? _loadedCdRoot;
     private long _operationGeneration;
     private long _volumeGeneration;
+    private long _lookupGeneration;
     private string _driveSnapshotSignature = "<uninitialized>";
 
     public MainWindow()
@@ -212,9 +213,17 @@ public partial class MainWindow : Window
             LibraryTitle.Text = disc.Title;
             LibrarySubtitle.Text = $"{disc.Artist.ToUpperInvariant()} · {_tracks.Count} TRACKS";
             SourceBadge.Text = disc.HasCdText ? "CD-TEXT" : "AUDIO CD";
-            SetStatus("Disc loaded", disc.HasCdText ? "CD-Text metadata found" : "This disc does not contain CD-Text");
+            SetStatus("Disc loaded", disc.CdText switch
+            {
+                CdTextAvailability.Present => "CD-Text metadata found",
+                CdTextAvailability.NotOnDisc => "This disc does not contain CD-Text",
+                _ => "The drive did not return CD-Text for this disc"
+            });
             UpdateEmptyState();
             if (_tracks.Count > 0) TrackList.SelectedIndex = 0;
+
+            // Only worth asking the internet when the disc could not name itself.
+            if (!disc.HasCdText && disc.Toc is not null) QueueAlbumLookup(disc.Toc);
             return true;
         }
         catch (Exception ex)
@@ -922,6 +931,53 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// Names the disc from MusicBrainz in the background. Deliberately not awaited: the
+    /// disc is already loaded and playable, and a machine with no route must cost nothing
+    /// but the request's own timeout.
+    /// </summary>
+    private void QueueAlbumLookup(CdToc toc)
+    {
+        var generation = ++_lookupGeneration;
+        _ = LookupAlbumAsync(toc, generation);
+    }
+
+    private async Task LookupAlbumAsync(CdToc toc, long generation)
+    {
+        var album = await MusicBrainzService.LookupAsync(toc);
+
+        // The disc may have been swapped, ejected or removed while the request was out.
+        if (album is null || _isClosing || generation != _lookupGeneration) return;
+        if (!_isCdLoaded) return;
+
+        var named = 0;
+        foreach (var track in _tracks)
+        {
+            if (track.Source != TrackSource.CompactDisc) continue;
+            if (!album.Tracks.TryGetValue(track.Number, out var found)) continue;
+            track.Title = found.Title;
+            if (found.Artist is not null) track.Artist = found.Artist;
+            else if (album.Artist is not null) track.Artist = album.Artist;
+            named++;
+        }
+
+        if (album.Album is not null) LibraryTitle.Text = album.Album;
+        if (album.Album is not null || album.Artist is not null)
+            LibrarySubtitle.Text = $"{(album.Artist ?? "Audio CD").ToUpperInvariant()} · {_tracks.Count} TRACKS";
+        SourceBadge.Text = "MUSICBRAINZ";
+
+        // The now-playing panel was written from the numbered titles this just replaced.
+        if (_currentIndex >= 0 && _currentIndex < _tracks.Count)
+        {
+            var current = _tracks[_currentIndex];
+            NowTitle.Text = current.Title;
+            NowArtist.Text = current.Artist;
+            FooterTitle.Text = current.Title;
+        }
+
+        SetStatus("Titles found online", $"{named} of {_tracks.Count} track(s) named from MusicBrainz");
+    }
+
     private void QueueProcessSessionVolume(double volume, bool expectCdMode)
     {
         var generation = ++_volumeGeneration;
@@ -967,6 +1023,7 @@ public partial class MainWindow : Window
         _isClosing = true;
         _operationGeneration++;
         _volumeGeneration++;
+        _lookupGeneration++;
         _timer.Stop();
         _cdMonitorTimer.Stop();
         _audioPlayer.Dispose();

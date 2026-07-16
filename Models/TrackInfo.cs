@@ -14,11 +14,38 @@ public sealed class TrackInfo : INotifyPropertyChanged
 {
     private bool _isPlaying;
     private bool _isChecked;
+    private string _title = "Untitled";
+    private string _artist = "Unknown artist";
 
     public int Number { get; init; }
-    public string Title { get; init; } = "Untitled";
-    public string Artist { get; init; } = "Unknown artist";
-    public string? Album { get; init; }
+
+    // Title and Artist are settable because an online lookup names the disc after the
+    // rows are already on screen; the rest of a track is fixed once it is read.
+    public string Title
+    {
+        get => _title;
+        set
+        {
+            if (_title == value) return;
+            _title = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public string Artist
+    {
+        get => _artist;
+        set
+        {
+            if (_artist == value) return;
+            _artist = value;
+            OnPropertyChanged();
+            // Subtitle prints the artist for CD tracks, so it goes stale with it.
+            OnPropertyChanged(nameof(Subtitle));
+        }
+    }
+
+    public string? Album { get; set; }
     public TimeSpan Duration { get; init; }
     public TrackSource Source { get; init; }
     public string? FilePath { get; init; }

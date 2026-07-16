@@ -16,6 +16,23 @@ public sealed class CdDriveService : IDisposable
     private const uint OpenExisting = 3;
     private const uint IoctlCdromReadTocEx = 0x00024054;
     private const int CdTextPackSize = 18;
+    private const byte CdromReadTocExFormatToc = 0x00;
+    private const byte CdromReadTocExFormatCdText = 0x05;
+
+    /// <summary>The 0x0909 a double-byte pack uses for "same as the previous track".</summary>
+    private const char DoubleByteSameAsPrevious = (char)0x0909;
+
+    private const int TocTrackDescriptorSize = 8;
+    private const byte LeadOutTrackNumber = 0xAA;
+
+    /// <summary>
+    /// Ceiling for a lead-in read. The header's 2-byte Length field would allow 65537, but
+    /// the driver rejects anything past ~0x8002 with ERROR_INVALID_PARAMETER and does not
+    /// document a limit; real lead-in data is a few KB, so this is never the binding
+    /// constraint - it only stops a corrupt header asking for an absurd buffer.
+    /// </summary>
+    private const int MaxTocTransfer = 0x8002;
+
     private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(2);
     private readonly string _alias = $"aurora_cd_{Guid.NewGuid():N}";
     private readonly BlockingCollection<MciWorkItem> _mciQueue = new();
@@ -165,7 +182,8 @@ public sealed class CdDriveService : IDisposable
                 cdText.DiscTitle ?? "Unknown disc",
                 cdText.DiscArtist ?? "Audio CD",
                 tracks,
-                cdText.HasText);
+                cdText.Availability,
+                ReadToc(driveRoot));
         }
         catch
         {
@@ -336,41 +354,101 @@ public sealed class CdDriveService : IDisposable
         return TimeSpan.FromMinutes(minutes) + TimeSpan.FromSeconds(seconds) + TimeSpan.FromSeconds(frames / 75d);
     }
 
-    private static CdTextData ReadCdText(string driveRoot)
+    /// <summary>
+    /// Reads a lead-in descriptor. The transfer length the driver accepts is far smaller
+    /// than the 2-byte Length field allows - 0x8002 on a PX-891SAF PLUS, and undocumented -
+    /// so ask with a 4-byte buffer first, take the declared length from the header, then
+    /// ask for exactly that. Asking for a fixed large buffer fails outright with
+    /// ERROR_INVALID_PARAMETER and looks identical to a disc with nothing on it.
+    /// </summary>
+    private static byte[]? ReadTocDescriptor(string driveRoot, byte format)
     {
-        var result = new CdTextData();
         var devicePath = $@"\\.\{driveRoot.TrimEnd('\\')}";
         using var handle = CreateFile(devicePath, GenericRead, FileShareRead | FileShareWrite,
             IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
-        if (handle.IsInvalid) return result;
+        if (handle.IsInvalid) return null;
 
-        var input = new byte[] { 0x05, 0, 0, 0 }; // CDROM_READ_TOC_EX_FORMAT_CDTEXT
-        var output = new byte[64 * 1024];
+        var input = new byte[] { format, 0, 0, 0 };
+        var header = new byte[4];
+        if (!DeviceIoControl(handle, IoctlCdromReadTocEx, input, input.Length,
+                header, header.Length, out var headerReturned, IntPtr.Zero) || headerReturned < 4)
+            return null;
+
+        // Length counts everything after itself, hence the two bytes back.
+        var total = ((header[0] << 8) | header[1]) + 2;
+        if (total <= 4) return Array.Empty<byte>();
+        if (total > MaxTocTransfer) total = MaxTocTransfer;
+
+        var output = new byte[total];
         if (!DeviceIoControl(handle, IoctlCdromReadTocEx, input, input.Length,
                 output, output.Length, out var returned, IntPtr.Zero) || returned < 4)
-            return result;
+            return null;
 
-        var declaredLength = (output[0] << 8) | output[1];
-        var available = Math.Min(returned, declaredLength + 2);
+        return output.AsSpan(0, Math.Min(returned, total)).ToArray();
+    }
+
+    /// <summary>
+    /// Reads the plain TOC for its frame offsets. Returns null if the drive refuses, which
+    /// only costs the online lookup - the disc still plays from MCI's own track table.
+    /// </summary>
+    private static CdToc? ReadToc(string driveRoot)
+    {
+        var descriptor = ReadTocDescriptor(driveRoot, CdromReadTocExFormatToc);
+        // Header is Length[2], FirstTrack, LastTrack; then 8 bytes per track descriptor.
+        if (descriptor is null || descriptor.Length < 4 + TocTrackDescriptorSize) return null;
+
+        var firstTrack = descriptor[2];
+        var lastTrack = descriptor[3];
+        if (firstTrack <= 0 || lastTrack < firstTrack) return null;
+
+        var offsets = new List<int>();
+        var leadOut = -1;
+        for (var offset = 4; offset + TocTrackDescriptorSize <= descriptor.Length; offset += TocTrackDescriptorSize)
+        {
+            var trackNumber = descriptor[offset + 2];
+            // Big-endian LBA in the last four bytes of the descriptor.
+            var address = (descriptor[offset + 4] << 24) | (descriptor[offset + 5] << 16) |
+                          (descriptor[offset + 6] << 8) | descriptor[offset + 7];
+            if (trackNumber == LeadOutTrackNumber) leadOut = address;
+            else if (trackNumber >= firstTrack && trackNumber <= lastTrack) offsets.Add(address);
+        }
+
+        if (leadOut < 0 || offsets.Count == 0) return null;
+        return new CdToc(firstTrack, lastTrack, leadOut, offsets);
+    }
+
+    private static CdTextData ReadCdText(string driveRoot)
+    {
+        var result = new CdTextData();
+        var descriptor = ReadTocDescriptor(driveRoot, CdromReadTocExFormatCdText);
+        if (descriptor is null)
+        {
+            // The drive refused the request, so nothing is known either way. That is not
+            // the same as a disc that carries no CD-Text, and must not be reported as one.
+            result.Availability = CdTextAvailability.Unavailable;
+            return result;
+        }
+
+        var available = descriptor.Length;
         if (available <= 4) return result;
 
         var packs = new List<CdTextPack>();
         for (var offset = 4; offset + CdTextPackSize <= available; offset += CdTextPackSize)
         {
-            var type = output[offset];
+            var type = descriptor[offset];
             if (type is not (0x80 or 0x81)) continue;
 
-            var trackAndExtension = output[offset + 1];
+            var trackAndExtension = descriptor[offset + 1];
             if ((trackAndExtension & 0x80) != 0) continue;
 
             var track = trackAndExtension & 0x7F;
-            var sequence = output[offset + 2];
-            var flags = output[offset + 3];
+            var sequence = descriptor[offset + 2];
+            var flags = descriptor[offset + 3];
             var characterPosition = flags & 0x0F;
             var blockNumber = (flags >> 4) & 0x07;
             var unicode = (flags & 0x80) != 0;
             packs.Add(new CdTextPack(type, track, sequence, characterPosition, blockNumber,
-                unicode, output.AsSpan(offset + 4, 12).ToArray()));
+                unicode, descriptor.AsSpan(offset + 4, 12).ToArray()));
         }
 
         var selectedBlock = packs.Any(pack => pack.BlockNumber == 0)
@@ -401,8 +479,9 @@ public sealed class CdDriveService : IDisposable
             }
         }
 
-        result.HasText = result.DiscTitle is not null || result.DiscArtist is not null ||
-                         result.Titles.Count > 0 || result.Artists.Count > 0;
+        if (result.DiscTitle is not null || result.DiscArtist is not null ||
+            result.Titles.Count > 0 || result.Artists.Count > 0)
+            result.Availability = CdTextAvailability.Present;
         return result;
     }
 
@@ -425,7 +504,7 @@ public sealed class CdDriveService : IDisposable
                 }
 
                 var builder = GetBuilder(builders, track);
-                if (character == '\t')
+                if (IsSameAsPrevious(character))
                 {
                     builder.Clear();
                     if (builders.TryGetValue(track - 1, out var previous)) builder.Append(previous);
@@ -441,9 +520,19 @@ public sealed class CdDriveService : IDisposable
 
     private static char[] DecodeUnicodePayload(byte[] payload)
     {
-        // The Windows structure exposes the payload as WCHAR[6], which is UTF-16LE.
-        return Encoding.Unicode.GetChars(payload);
+        // MSB-first per the CD-Text spec, and cdrom.sys passes the lead-in bytes through
+        // untransformed. The WCHAR[6] in the Windows struct is a convenience declaration
+        // that reads as little-endian on x86 and byte-swaps every character.
+        return Encoding.BigEndianUnicode.GetChars(payload);
     }
+
+    /// <summary>
+    /// "Same as the previous track" is a TAB in single-byte text, but a double-byte pack
+    /// spells it 0x0909 rather than 0x0009. Both are accepted: the value is a marker, and
+    /// neither is meaningful as a character in a title.
+    /// </summary>
+    private static bool IsSameAsPrevious(char character) =>
+        character == '\t' || character == DoubleByteSameAsPrevious;
 
     private static StringBuilder GetBuilder(Dictionary<int, StringBuilder> builders, int track)
     {
@@ -552,7 +641,7 @@ public sealed class CdDriveService : IDisposable
     {
         public string? DiscTitle { get; set; }
         public string? DiscArtist { get; set; }
-        public bool HasText { get; set; }
+        public CdTextAvailability Availability { get; set; } = CdTextAvailability.NotOnDisc;
         public Dictionary<int, string> Titles { get; } = new();
         public Dictionary<int, string> Artists { get; } = new();
     }
@@ -587,11 +676,36 @@ public sealed class CdDriveService : IDisposable
         byte[] input, int inputSize, byte[] output, int outputSize, out int bytesReturned, IntPtr overlapped);
 }
 
+/// <summary>
+/// Whether the disc's own text could be read. A drive that refuses the request tells us
+/// nothing, and must not be reported as a disc that simply carries no text.
+/// </summary>
+public enum CdTextAvailability
+{
+    NotOnDisc,
+    Present,
+    Unavailable
+}
+
 public sealed record CdDiscInfo(
     string Title,
     string Artist,
     IReadOnlyList<TrackInfo> Tracks,
-    bool HasCdText);
+    CdTextAvailability CdText,
+    CdToc? Toc)
+{
+    public bool HasCdText => CdText == CdTextAvailability.Present;
+}
+
+/// <summary>
+/// Raw table of contents, in the frame offsets an online lookup is keyed on. MCI reports
+/// track lengths but discards the geometry, so this comes from the drive directly.
+/// </summary>
+public sealed record CdToc(
+    int FirstTrack,
+    int LastTrack,
+    int LeadOutOffset,
+    IReadOnlyList<int> TrackOffsets);
 
 public sealed record CdPlaybackStatus(
     int Track,

@@ -6,6 +6,7 @@ Aurora is a modern Windows desktop audio player built with WPF and .NET 8.
 
 - Plays physical audio CDs through the Windows CD audio device
 - Reads disc title, artist, track titles, and track artists from CD-Text when the drive and disc expose it
+- Looks up disc and track titles on MusicBrainz when a disc carries no CD-Text, without ever holding up playback
 - Lets you choose between multiple installed optical drives
 - Detects audio CDs at startup and automatically loads newly inserted discs
 - Detects disc removal and returns the player to its ready state
@@ -29,6 +30,24 @@ and the list keeps your highlighted rows; the playing track is marked in place.
 Double-clicking any track leaves the selection and returns to playing the album
 through from that point. Play and double-click are otherwise unchanged.
 
+## Naming a disc
+
+An audio CD carries no filenames, so Aurora names it from two sources, in order.
+
+**CD-Text**, when the disc has it: read straight from the lead-in, offline and instant.
+Most commercially pressed discs do not carry it.
+
+**MusicBrainz**, when the disc does not. Aurora computes the disc's ID from its own
+table of contents and asks musicbrainz.org for the release. This happens in the
+background *after* the disc has loaded and is already playable — the track list appears
+immediately as numbered tracks, and titles replace them a moment later if the disc is
+known. Nothing waits on the network: with no connection the request fails in well under
+a second, and a connection that accepts but never answers is cut off after eight
+seconds. Either way the disc plays and the numbered tracks stand. Discs nobody has
+submitted to MusicBrainz simply stay numbered.
+
+The lookup only runs for discs without CD-Text, and sends nothing but the disc's ID.
+
 ## Run from source
 
 Install the .NET 8 SDK or newer, then run:
@@ -51,6 +70,9 @@ The published application is written to `bin/Release/net8.0-windows/win-x64/publ
 
 - FLAC playback uses Windows Media Foundation through NAudio. Current Windows 10 and Windows 11 installations include the required FLAC decoder.
 - CD-Text is read directly with `IOCTL_CDROM_READ_TOC_EX`. Some discs contain no CD-Text, and some USB optical drives do not pass CD-Text data through to Windows; Aurora falls back to numbered tracks in either case.
+- A lead-in read asks for a 4-byte header first and then for exactly the length that header declares. The driver accepts far less than the header's 2-byte length field allows — 0x8002 on a PX-891SAF PLUS — and does not document the limit, so a fixed large buffer is rejected outright with `ERROR_INVALID_PARAMETER`. Because every failure produces an empty result, that rejection is indistinguishable from a disc with nothing on it, which is exactly how it went unnoticed.
+- Aurora distinguishes a disc that carries no CD-Text from a drive that refused to answer, and says so. Only the first is a statement about the disc.
+- The MusicBrainz disc ID is computed from the raw TOC read with `CDROM_READ_TOC_EX_FORMAT_TOC`, since MCI reports track lengths but discards the frame offsets the ID is built from.
 - For physical CDs, Aurora applies the slider to the Windows audio session created for its MCI playback. The slider remains enabled and retries briefly while Windows creates that session.
 - CD pause is implemented as an exact track/frame stop-and-resume operation because some optical drives do not expose a reliable paused MCI state.
 - Playing a selection that skips tracks gives each track an explicit MCI end point, which costs a short re-cue gap between tracks. Whenever the rest of the queue is simply the rest of the disc in order, Aurora issues one unbounded play instead and the drive runs on gaplessly, so ordinary album playback keeps that path unchanged. The test reads the disc's own track numbering rather than list order, so it also stops in front of a data track that was filtered out of the list rather than running into it.
@@ -71,7 +93,18 @@ fires as the last track runs out, and stays silent through steady playback and w
 paused. Optical-drive enumeration holds its handle count across 400 sweeps, roughly
 thirteen minutes of the drive monitor's polling.
 
-Two paths remain unexercised. The test disc carries no CD-Text, so disc and track text
-parsing ran only its numbered-track fallback. No mixed-mode disc was available, so
-stopping in front of a filtered-out data track follows from the track numbering rather
-than from a measurement.
+Online lookup was exercised end to end on the same drive. The 18-track test disc, which
+carries no CD-Text, loaded and became playable as numbered tracks, and was then named
+from MusicBrainz in the background; all 18 tracks took their real titles and artists
+while the UI stayed responsive. The disc ID calculation reproduces MusicBrainz's own
+published example exactly. Every shape of broken connection was checked against the
+timeout: an unresolvable host fails in 0.1s, a refused port in 2.0s, and a black-holed
+address is cut off at the 8s bound; each raises an error the lookup treats as "no
+titles" rather than as a fault.
+
+Some paths remain unexercised. No disc carrying CD-Text was available, so the parser
+itself is still only reasoned about — what was fixed and proven is that the read was
+being rejected before any parsing could happen. Double-byte (non-Latin) CD-Text is
+untested for the same reason. No mixed-mode disc was available, so stopping in front of
+a filtered-out data track follows from the track numbering rather than from a
+measurement.
