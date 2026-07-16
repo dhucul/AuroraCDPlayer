@@ -113,6 +113,42 @@
             <Setter Property="Background" Value="#33263D"/>
         </Style>
 
+        <Style x:Key="RepeatTransportButton" TargetType="ToggleButton">
+            <Setter Property="Width" Value="46"/>
+            <Setter Property="Height" Value="42"/>
+            <Setter Property="Foreground" Value="#8E879A"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Surface" Background="{TemplateBinding Background}" CornerRadius="12">
+                            <!-- The glyph lives on a TextBlock with the family set locally, not on a
+                                 ContentPresenter: the implicit TextBlock style above sets FontFamily,
+                                 and a style setter beats the inherited value, so a ContentPresenter
+                                 would draw U+E8EE in the UI font. Private-use codepoints have no font
+                                 fallback, so it comes out as an empty box - unlike the transport's
+                                 real Unicode arrows, which fall back and hide the problem. -->
+                            <TextBlock Text="&#xE8EE;" FontFamily="Segoe Fluent Icons" FontSize="16"
+                                       Foreground="{TemplateBinding Foreground}"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <!-- Checked first, so hover may relight the surface underneath it while the
+                                 accent foreground goes on saying "on". -->
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#33263D"/>
+                                <Setter Property="Foreground" Value="{StaticResource AccentBrightBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="#463B56"/></Trigger>
+                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Surface" Property="Opacity" Value="0.65"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Surface" Property="Opacity" Value="0.3"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <Style x:Key="PillButton" TargetType="Button">
             <Setter Property="Foreground" Value="{StaticResource TextBrush}"/>
             <Setter Property="Background" Value="#26202F"/>

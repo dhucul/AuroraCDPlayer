@@ -30,6 +30,9 @@ Ticks decide what plays; the row highlight is only a cursor, so it follows the m
 without disturbing your choice. Double-clicking any track ignores the ticks and plays
 the album through from that point.
 
+The repeat button loops whatever is playing rather than letting it finish: the ticked
+tracks when a selection is playing, otherwise the whole disc.
+
 ## Naming a disc
 
 An audio CD carries no filenames, so Aurora names it from two sources, in order.

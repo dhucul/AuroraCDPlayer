@@ -322,6 +322,12 @@
                             <Button x:Name="PlayPauseButton" Style="{StaticResource PlayButton}" Content="▶" Click="PlayPause_Click" ToolTip="Play" AutomationProperties.Name="Play or pause"/>
                             <Button x:Name="NextButton" Style="{StaticResource TransportStepButton}" Content="⏭" Click="Next_Click" Margin="14,0,0,0" ToolTip="Next track" AutomationProperties.Name="Next track"/>
                         </StackPanel>
+                        <!-- Right-aligned in the same cell rather than inside the StackPanel, so
+                             Play stays centred; the volume row opposite has no space left. -->
+                        <ToggleButton x:Name="RepeatButton" Style="{StaticResource RepeatTransportButton}"
+                                      HorizontalAlignment="Right" VerticalAlignment="Center"
+                                      ToolTip="Repeat the ticked tracks, or the whole disc when none are ticked"
+                                      AutomationProperties.Name="Repeat"/>
                         <Grid Grid.Row="1">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="42"/><ColumnDefinition Width="*"/><ColumnDefinition Width="42"/></Grid.ColumnDefinitions>
                             <TextBlock x:Name="ElapsedText" Text="0:00" Foreground="#716A7E" FontSize="10" VerticalAlignment="Center"/>

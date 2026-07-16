@@ -418,11 +418,25 @@ public partial class MainWindow : Window
         PlayTrack(_playQueue[queuePosition], position);
     }
 
-    /// <summary>Plays the next queued track; false once the queue is exhausted.</summary>
+    /// <summary>
+    /// Plays the next queued track; false once the queue is exhausted, which is what ends
+    /// playback. With repeat on it never is - the queue wraps instead, and since the queue
+    /// is the ticked tracks whenever a selection is playing, that repeats exactly those.
+    /// </summary>
     private bool AdvanceQueue()
     {
-        if (_queuePosition < 0 || _queuePosition + 1 >= _playQueue.Count) return false;
-        PlayQueuePosition(_queuePosition + 1);
+        if (_queuePosition < 0 || _playQueue.Count == 0) return false;
+
+        if (_queuePosition + 1 < _playQueue.Count)
+        {
+            PlayQueuePosition(_queuePosition + 1);
+            return true;
+        }
+
+        // Read the button rather than mirror it into a field: one source of truth, and
+        // nothing to fall out of step with it.
+        if (RepeatButton.IsChecked != true) return false;
+        PlayQueuePosition(0);
         return true;
     }
 
