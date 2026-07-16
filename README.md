@@ -30,8 +30,9 @@ Ticks decide what plays; the row highlight is only a cursor, so it follows the m
 without disturbing your choice. Double-clicking any track ignores the ticks and plays
 the album through from that point.
 
-The repeat button loops whatever is playing rather than letting it finish: the ticked
-tracks when a selection is playing, otherwise the whole disc.
+The repeat button plays the current track over and over instead of moving on. It takes
+effect straight away, whether it is turned on before playing or part-way through a
+song, and turning it off lets playback continue normally from wherever it is.
 
 ## Naming a disc
 
@@ -82,6 +83,7 @@ The published application is written to `bin/Release/net8.0-windows/win-x64/publ
 - An MCI end point is approximate: drives overshoot it by a few frames and park just inside the following track, reporting that track rather than the tail of the requested one. Aurora therefore ends a bounded track when the reported track passes the requested one.
 - A drive keeps reporting `playing` after a disc runs out, and after a bounded end point, with only the position standing still. Transport state alone cannot detect the end of a disc, so Aurora watches for the position holding still at the end of the track instead. Both behaviours were measured on a PLEXTOR PX-891SAF PLUS.
 - Previous restarts the current track once more than three seconds have elapsed, and steps back only near a track's start.
+- Repeat gives the current track an explicit MCI end point even when the queue would otherwise play unbounded. An unbounded play hands the disc to the drive until it runs out, and the drive walks from one track into the next on its own without ever reporting that a track ended — so there is no moment at which the track could be played again. Toggling repeat mid-song re-issues the current track from where it has got to, since the boundedness of a play is fixed when the play is issued.
 - CD playback requires a physical optical drive and a music CD.
 
 ## Verified on this build

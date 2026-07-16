@@ -331,6 +331,19 @@ public partial class MainWindow : Window
         AdvanceQueue();
     }
 
+    private void Repeat_Click(object sender, RoutedEventArgs e)
+    {
+        // The boundedness of a disc play is fixed when the play is issued, so a disc
+        // already running would ignore this until it ran out. Re-issue the current track
+        // from where it has got to, under the new mode.
+        if (_currentIndex < 0 || _currentIndex >= _tracks.Count) return;
+        if (_tracks[_currentIndex].Source != TrackSource.CompactDisc) return;
+
+        var status = _cdPlayer.GetPlaybackStatus();
+        if (!status.IsPlaying || _cdEnded) return;
+        PlayTrack(_currentIndex, status.Position);
+    }
+
     private void PlaySelected_Click(object sender, RoutedEventArgs e)
     {
         var selected = CheckedTrackIndices();
@@ -419,24 +432,24 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Plays the next queued track; false once the queue is exhausted, which is what ends
-    /// playback. With repeat on it never is - the queue wraps instead, and since the queue
-    /// is the ticked tracks whenever a selection is playing, that repeats exactly those.
+    /// Plays whatever comes after the track that just ended; false once there is nothing,
+    /// which is what ends playback. With repeat on there always is - the same track plays
+    /// again.
     /// </summary>
     private bool AdvanceQueue()
     {
-        if (_queuePosition < 0 || _playQueue.Count == 0) return false;
-
-        if (_queuePosition + 1 < _playQueue.Count)
-        {
-            PlayQueuePosition(_queuePosition + 1);
-            return true;
-        }
+        if (_queuePosition < 0 || _queuePosition >= _playQueue.Count) return false;
 
         // Read the button rather than mirror it into a field: one source of truth, and
         // nothing to fall out of step with it.
-        if (RepeatButton.IsChecked != true) return false;
-        PlayQueuePosition(0);
+        if (RepeatButton.IsChecked == true)
+        {
+            PlayQueuePosition(_queuePosition);
+            return true;
+        }
+
+        if (_queuePosition + 1 >= _playQueue.Count) return false;
+        PlayQueuePosition(_queuePosition + 1);
         return true;
     }
 
@@ -500,7 +513,13 @@ public partial class MainWindow : Window
                 ResetCdPlaybackWatch();
                 // Bound the play only when the queue would otherwise run on past what
                 // was selected; a full run to the end of the disc stays gapless.
-                var stopBefore = QueueRunsToEndOfDisc() ? (int?)null : track.Number + 1;
+                // Repeat always bounds: an unbounded play hands the disc to the drive
+                // until it runs out, and the drive walks into the next track on its own
+                // without ever telling us this one ended - so there is no moment at which
+                // the track could be played again.
+                var stopBefore = RepeatButton.IsChecked != true && QueueRunsToEndOfDisc()
+                    ? (int?)null
+                    : track.Number + 1;
                 _cdPlayer.PlayTrack(track.Number, position, stopBefore);
                 // Only once the drive has taken the command: recording it first would
                 // leave the tick loop waiting for a track that was never played, and it
