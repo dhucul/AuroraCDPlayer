@@ -50,6 +50,9 @@ public partial class MainWindow : Window
     private int _cdRequestedTrack;
     private bool _cdTrackConfirmed;
     private bool _cdBounded;
+
+    /// <summary>The disc's own last track number, data tracks included.</summary>
+    private int _discLastTrack;
     private string? _loadedCdRoot;
     private long _operationGeneration;
     private long _volumeGeneration;
@@ -211,6 +214,7 @@ public partial class MainWindow : Window
 
             _tracks.Clear();
             foreach (var track in disc.Tracks) _tracks.Add(track);
+            _discLastTrack = disc.LastTrackNumber;
             _isCdLoaded = true;
             _loadedCdRoot = selectedDrive.Root;
             _knownMediaDrives.Add(selectedDrive.Root);
@@ -282,9 +286,11 @@ public partial class MainWindow : Window
                 // The position stands still while the drive spins back up. Without a
                 // fresh baseline, resuming near the end of a track reads as a stall.
                 ResetCdPlaybackWatch();
-                // An unbounded play may have rolled on since the last explicit request.
-                _cdRequestedTrack = current.Number;
-                _cdPlayer.Resume();
+                // Take the track from the resume itself rather than from the row on
+                // screen: a pause taken mid-seek resumes where the drive was, not where
+                // the user had asked to go, and guessing wrong strands the tick loop.
+                var resumed = _cdPlayer.Resume();
+                if (resumed > 0) _cdRequestedTrack = resumed;
             }
             else
             {
@@ -367,9 +373,16 @@ public partial class MainWindow : Window
     {
         // Every row written here echoes back as a bubbled Checked, so without this the
         // sweep would re-derive once per track and flicker through "mixed" on the way.
+        // try/finally because a latched flag would deaden every later tick, silently.
         _isSyncingTicks = true;
-        foreach (var track in _tracks) track.IsChecked = ticked;
-        _isSyncingTicks = false;
+        try
+        {
+            foreach (var track in _tracks) track.IsChecked = ticked;
+        }
+        finally
+        {
+            _isSyncingTicks = false;
+        }
         RefreshCheckedState();
     }
 
@@ -423,6 +436,11 @@ public partial class MainWindow : Window
         if (_queuePosition < 0 || _playQueue.Count == 0) return true;
         if (_playQueue[^1] != _tracks.Count - 1) return false;
 
+        // The last track in the list is not the last track on the disc when a data track
+        // was filtered off the end - the usual CD-Extra layout. Playing unbounded there
+        // runs the drive into the data track, where the end can never be detected.
+        if (_tracks.Count > 0 && _tracks[^1].Number != _discLastTrack) return false;
+
         for (var position = _queuePosition; position + 1 < _playQueue.Count; position++)
         {
             var current = _playQueue[position];
@@ -469,9 +487,12 @@ public partial class MainWindow : Window
                 // Bound the play only when the queue would otherwise run on past what
                 // was selected; a full run to the end of the disc stays gapless.
                 var stopBefore = QueueRunsToEndOfDisc() ? (int?)null : track.Number + 1;
+                _cdPlayer.PlayTrack(track.Number, position, stopBefore);
+                // Only once the drive has taken the command: recording it first would
+                // leave the tick loop waiting for a track that was never played, and it
+                // waits forever.
                 _cdRequestedTrack = track.Number;
                 _cdBounded = stopBefore is not null;
-                _cdPlayer.PlayTrack(track.Number, position, stopBefore);
                 QueueProcessSessionVolume(VolumeSlider.Value, expectCdMode: true);
             }
 

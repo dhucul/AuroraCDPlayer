@@ -182,6 +182,7 @@ public sealed class CdDriveService : IDisposable
                 cdText.DiscTitle ?? "Unknown disc",
                 cdText.DiscArtist ?? "Audio CD",
                 tracks,
+                count,
                 cdText.Availability,
                 ReadToc(driveRoot));
         }
@@ -231,13 +232,20 @@ public sealed class CdDriveService : IDisposable
         _isPaused = true;
     });
 
-    public void Resume() => InvokeMci(() =>
+    /// <summary>
+    /// Resumes, and reports the track it actually resumed into. That is not necessarily
+    /// the track the caller last asked for: a pause taken while the drive was still
+    /// seeking captures wherever the drive had got to, and a caller that assumes
+    /// otherwise will sit waiting for a track that is never played.
+    /// </summary>
+    public int Resume() => InvokeMci(() =>
     {
-        if (!_opened || !_isPaused) return;
+        if (!_opened || !_isPaused) return 0;
         _isPaused = false;
         // Reuses the active end point, so resuming inside a selection does not let the
         // disc run on past the track that was chosen.
         PlayFromCore(_pausedTrack, _pausedPosition);
+        return _pausedTrack;
     });
 
     public void Stop() => InvokeMci(() =>
@@ -691,10 +699,17 @@ public sealed record CdDiscInfo(
     string Title,
     string Artist,
     IReadOnlyList<TrackInfo> Tracks,
+    int TrackCount,
     CdTextAvailability CdText,
     CdToc? Toc)
 {
     public bool HasCdText => CdText == CdTextAvailability.Present;
+
+    /// <summary>
+    /// The disc's own last track number, which is not the last track in
+    /// <see cref="Tracks"/> when a data track was filtered off the end.
+    /// </summary>
+    public int LastTrackNumber => TrackCount;
 }
 
 /// <summary>

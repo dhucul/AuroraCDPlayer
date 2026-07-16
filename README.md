@@ -22,13 +22,13 @@ Aurora is a modern Windows desktop audio player built with WPF and .NET 8.
 
 ## Playing a selection
 
-Select one or more tracks in the list, using Ctrl and Shift for multiple, and press
-**Play selected**. Aurora plays exactly those tracks in list order and then reports
-*Selection complete*. While a selection is playing, Next and Previous move within it,
-and the list keeps your highlighted rows; the playing track is marked in place.
+Tick the tracks you want and press **Play selected**. Aurora plays exactly those, in
+list order, and then reports *Selection complete*. While a selection is playing, Next
+and Previous move within it. The tick in the column header takes or clears them all.
 
-Double-clicking any track leaves the selection and returns to playing the album
-through from that point. Play and double-click are otherwise unchanged.
+Ticks decide what plays; the row highlight is only a cursor, so it follows the music
+without disturbing your choice. Double-clicking any track ignores the ticks and plays
+the album through from that point.
 
 ## Naming a disc
 

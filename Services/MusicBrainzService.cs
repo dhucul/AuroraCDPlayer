@@ -43,9 +43,16 @@ public static class MusicBrainzService
         input.Append($"{toc.LastTrack:X2}");
         input.Append($"{toc.LeadOutOffset + lbaToFrameOffset:X8}");
         for (var track = 1; track <= offsetCount; track++)
-            input.Append(track <= toc.TrackOffsets.Count
-                ? $"{toc.TrackOffsets[track - 1] + lbaToFrameOffset:X8}"
+        {
+            // Indexed by track number, not by position in the list: offsets outside
+            // [FirstTrack, LastTrack] stay zero. Red Book starts audio CDs at track 1, so
+            // the two only differ on a disc that should not exist - but keying off the
+            // list would hash the wrong slots if one ever did.
+            var offset = track - toc.FirstTrack;
+            input.Append(offset >= 0 && offset < toc.TrackOffsets.Count
+                ? $"{toc.TrackOffsets[offset] + lbaToFrameOffset:X8}"
                 : "00000000");
+        }
 
         var hash = SHA1.HashData(Encoding.ASCII.GetBytes(input.ToString()));
         return Convert.ToBase64String(hash).Replace('+', '.').Replace('/', '_').Replace('=', '-');
@@ -57,15 +64,15 @@ public static class MusicBrainzService
     /// </summary>
     public static async Task<AlbumMetadata?> LookupAsync(CdToc toc)
     {
-        // A cheap gate so an obviously disconnected machine never waits on DNS. It only
-        // proves an adapter is up, so the timeout above is what actually bounds the wait.
-        if (!NetworkInterface.GetIsNetworkAvailable()) return null;
-
         var discId = ComputeDiscId(toc);
         var url = $"https://musicbrainz.org/ws/2/discid/{discId}?fmt=json&inc=artist-credits+recordings";
 
         try
         {
+            // A cheap gate so an obviously disconnected machine never waits on DNS. It
+            // only proves an adapter is up, so the timeout is what bounds the real wait.
+            if (!NetworkInterface.GetIsNetworkAvailable()) return null;
+
             using var response = await Http.GetAsync(url).ConfigureAwait(false);
             // 404 is the normal answer for a disc nobody has submitted.
             if (!response.IsSuccessStatusCode) return null;
@@ -73,19 +80,18 @@ public static class MusicBrainzService
             var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
             return Parse(body, discId);
         }
-        catch (HttpRequestException)
+        catch (Exception ex) when (ex is HttpRequestException      // no route, DNS, TLS
+                                      or TaskCanceledException     // the timeout elapsed
+                                      or NetworkInformationException
+                                      or JsonException             // a portal's login page
+                                      or InvalidOperationException // JSON of an unexpected shape
+                                      or FormatException           // a number that is not one
+                                      or KeyNotFoundException)
         {
-            // No route, DNS failure, TLS failure: offline in one form or another.
-            return null;
-        }
-        catch (TaskCanceledException)
-        {
-            // The timeout elapsed - a connection that accepted but never answered.
-            return null;
-        }
-        catch (JsonException)
-        {
-            // A captive portal answering with a login page rather than the API.
+            // Caller-visible failure is always just "no titles". The list is wide because
+            // this runs unawaited: anything not caught here is never observed by anyone,
+            // and JsonElement reports a wrong *shape* as InvalidOperationException rather
+            // than as JsonException.
             return null;
         }
     }
