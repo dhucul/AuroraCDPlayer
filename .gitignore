@@ -361,3 +361,6 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+# Installer output (the built setup is a build artifact, only the .iss is tracked)
+dist/
+installer/Output/
