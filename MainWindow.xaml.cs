@@ -135,10 +135,12 @@ public partial class MainWindow : Window
             LibraryTitle.Text = "Your music";
             LibrarySubtitle.Text = $"{_tracks.Count} LOCAL TRACK{(_tracks.Count == 1 ? string.Empty : "S")} · WAV · MP3 · FLAC";
             SourceBadge.Text = "LOCAL FILES";
-            SetStatus(_tracks.Count > 0 ? "Music added" : "No playable files", failed > 0 ? $"{failed} file(s) could not be opened" : $"{_tracks.Count} track(s) ready");
             UpdateEmptyState();
 
             if (_tracks.Count > 0) TrackList.SelectedIndex = 0;
+
+            // After the selection, which writes its own footer over anything set before it.
+            SetStatus(_tracks.Count > 0 ? "Music added" : "No playable files", failed > 0 ? $"{failed} file(s) could not be opened" : $"{_tracks.Count} track(s) ready");
         }
         finally
         {
@@ -213,14 +215,17 @@ public partial class MainWindow : Window
             LibraryTitle.Text = disc.Title;
             LibrarySubtitle.Text = $"{disc.Artist.ToUpperInvariant()} · {_tracks.Count} TRACKS";
             SourceBadge.Text = disc.HasCdText ? "CD-TEXT" : "AUDIO CD";
+            UpdateEmptyState();
+            if (_tracks.Count > 0) TrackList.SelectedIndex = 0;
+
+            // After the selection: selecting a row writes its own footer, so a status set
+            // before this point never survives to be read.
             SetStatus("Disc loaded", disc.CdText switch
             {
                 CdTextAvailability.Present => "CD-Text metadata found",
                 CdTextAvailability.NotOnDisc => "This disc does not contain CD-Text",
                 _ => "The drive did not return CD-Text for this disc"
             });
-            UpdateEmptyState();
-            if (_tracks.Count > 0) TrackList.SelectedIndex = 0;
 
             // Only worth asking the internet when the disc could not name itself.
             if (!disc.HasCdText && disc.Toc is not null) QueueAlbumLookup(disc.Toc);
