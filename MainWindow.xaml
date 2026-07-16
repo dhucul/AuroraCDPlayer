@@ -102,7 +102,16 @@
                           ToolTip="Include this track in Play selected"
                           AutomationProperties.Name="Include this track"/>
                 <Grid Grid.Column="1" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding NumberText}" Foreground="#6F687D" FontSize="12" HorizontalAlignment="Center"/>
+                    <!-- The number and the play arrow share this cell, so the number has to
+                         hide while the arrow shows; otherwise a digit's stroke (the 1 in
+                         "01"/"11") pokes out past the triangle and reads as a hanging string. -->
+                    <TextBlock Text="{Binding NumberText}" Foreground="#6F687D" FontSize="12" HorizontalAlignment="Center">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+                                <Style.Triggers><DataTrigger Binding="{Binding IsPlaying}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
                     <TextBlock Text="&#xE768;" FontFamily="Segoe Fluent Icons" Foreground="{StaticResource AccentBrightBrush}" FontSize="14" HorizontalAlignment="Center">
                         <TextBlock.Style>
                             <Style TargetType="TextBlock">
@@ -199,7 +208,10 @@
                         </Grid.RowDefinitions>
                         <TextBlock Text="N O W  P L A Y I N G" Foreground="#777083" FontSize="10" FontWeight="Bold"/>
 
-                        <Grid Grid.Row="1" VerticalAlignment="Center" HorizontalAlignment="Center" Width="218" Height="218">
+                        <Grid Grid.Row="1" x:Name="SpeakerVisual" VerticalAlignment="Center" HorizontalAlignment="Center" Width="218" Height="218" RenderTransformOrigin="0.5,0.5">
+                            <Grid.RenderTransform>
+                                <ScaleTransform x:Name="SpeakerScale" ScaleX="1" ScaleY="1"/>
+                            </Grid.RenderTransform>
                             <Ellipse Fill="#08070B">
                                 <Ellipse.Effect><DropShadowEffect Color="#000000" BlurRadius="34" ShadowDepth="14" Opacity="0.62"/></Ellipse.Effect>
                             </Ellipse>

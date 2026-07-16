@@ -23,6 +23,22 @@ public partial class MainWindow : Window
     /// <summary>How close to a track's end a stall must be to count as the disc running out.</summary>
     private const double CdEndOfTrackToleranceSeconds = 2;
 
+    // Now Playing disc bounce — reacts to the PC's live audio output. See Speaker_OnRendering.
+    /// <summary>Maximum extra scale at a full-level beat (~9%).</summary>
+    private const double SpeakerAmplitude = 0.09;
+    /// <summary>How fast the disc grows toward a louder moment (fast, so beats punch).</summary>
+    private const double SpeakerAttack = 0.6;
+    /// <summary>How fast it shrinks back (fairly fast, so the gaps between beats show).</summary>
+    private const double SpeakerDecay = 0.3;
+    /// <summary>Quietest level treated as a loudness reference, so silence is not amplified.</summary>
+    private const double SpeakerRefFloor = 0.04;
+    /// <summary>Per-frame release of the adaptive loudness reference; it holds near the recent peak.</summary>
+    private const double SpeakerRefDecay = 0.997;
+    /// <summary>Output-idle time (ms) during playback before the loopback meter is re-acquired.</summary>
+    private const long SpeakerMeterRestartMs = 500;
+    /// <summary>Minimum gap (ms) between meter re-acquisitions, so it doesn't churn while silent.</summary>
+    private const long SpeakerMeterRestartCooldownMs = 1000;
+
     private readonly ObservableCollection<TrackInfo> _tracks = new();
 
     /// <summary>Indices into <see cref="_tracks"/> that playback will visit, in order.</summary>
@@ -54,6 +70,15 @@ public partial class MainWindow : Window
     /// <summary>The disc's own last track number, data tracks included.</summary>
     private int _discLastTrack;
     private string? _loadedCdRoot;
+
+    // Now Playing disc bounce state (see Speaker_OnRendering).
+    private readonly SystemAudioMeter _systemMeter = new();
+    private bool _speakerHooked;
+    private bool _speakerActive;
+    private double _speakerLevel;
+    private double _speakerRef = SpeakerRefFloor;
+    private long _meterRestartAfterTicks;
+
     private long _operationGeneration;
     private long _volumeGeneration;
     private long _lookupGeneration;
@@ -80,6 +105,8 @@ public partial class MainWindow : Window
         SetLocalVolumeMode(true);
         _timer.Start();
         _cdMonitorTimer.Start();
+        // Meter the PC's audio output so the disc can react to real sound, CD included.
+        _systemMeter.Start();
         ApplyLibraryControlsEnabled(true);
         UpdateEmptyState();
         await DetectCdsAsync(loadExistingDisc: true);
@@ -561,6 +588,22 @@ public partial class MainWindow : Window
 
     private void Timer_Tick(object? sender, EventArgs e)
     {
+        // Loopback only delivers while the output is actively rendering, and a capture started
+        // during silence (or after the output was toggled off) never latches onto audio that
+        // starts later — it has to be re-acquired once sound is flowing. So: start it if it is
+        // not running, and while playback is active, restart it if it has been quiet for a while
+        // (rate-limited so it doesn't churn). A restart that lands once sound resumes catches it.
+        var nowTicks = Environment.TickCount64;
+        if (!_systemMeter.IsRunning)
+        {
+            _systemMeter.Start();
+        }
+        else if (_speakerActive && _systemMeter.IdleMs > SpeakerMeterRestartMs && nowTicks >= _meterRestartAfterTicks)
+        {
+            _systemMeter.Restart();
+            _meterRestartAfterTicks = nowTicks + SpeakerMeterRestartCooldownMs;
+        }
+
         if (_currentIndex < 0 || _currentIndex >= _tracks.Count) return;
         var current = _tracks[_currentIndex];
 
@@ -802,6 +845,64 @@ public partial class MainWindow : Window
                           : !_cdEnded && (cdPlaying ?? _cdPlayer.IsPlaying));
         PlayPauseButton.Content = playing ? "Ⅱ" : "▶";
         PlayPauseButton.ToolTip = playing ? "Pause" : "Play";
+        UpdateSpeakerBounce(playing);
+    }
+
+    /// <summary>
+    /// Keeps the Now Playing disc's bounce in step with real playback. Records the current
+    /// source and whether sound is actually being produced, and starts the per-frame render
+    /// loop while something is playing. The loop itself eases the disc back to rest and
+    /// unsubscribes once playback stops, so turning it "off" needs nothing here.
+    /// </summary>
+    private void UpdateSpeakerBounce(bool playing)
+    {
+        _speakerActive = playing;
+        if (playing && !_speakerHooked)
+        {
+            _speakerHooked = true;
+            CompositionTarget.Rendering += Speaker_OnRendering;
+        }
+    }
+
+    /// <summary>
+    /// Drives the disc's scale once per rendered frame from the live output level (measured by
+    /// the loopback meter, so it works for CDs and files alike), with a fast attack and slower
+    /// release so it pumps on beats like a woofer. With nothing playing — or the output silent —
+    /// the disc eases to rest and the loop unsubscribes itself so it costs nothing at idle.
+    /// </summary>
+    private void Speaker_OnRendering(object? sender, EventArgs e)
+    {
+        // The disc follows the live output level only. When playback is paused/stopped, or the
+        // output is silent, or metering is unavailable, the target is 0 and the disc rests —
+        // there is no fake pulse to invert against the sound.
+        double target = 0;
+        if (_speakerActive && _systemMeter.IsRunning)
+        {
+            // Peak-adaptive normalization, like a loudness meter: the reference jumps up to any
+            // new loud moment and then releases slowly, so it sits near the music's recent peak.
+            // Dividing by it makes the loudest beats a full bounce and quieter parts less, so the
+            // disc tracks the tune's dynamics regardless of the absolute volume.
+            var raw = _systemMeter.Level;
+            _speakerRef = raw > _speakerRef ? raw : Math.Max(SpeakerRefFloor, _speakerRef * SpeakerRefDecay);
+            target = Math.Clamp(raw / _speakerRef, 0, 1);
+        }
+
+        var rate = target > _speakerLevel ? SpeakerAttack : SpeakerDecay;
+        _speakerLevel += (target - _speakerLevel) * rate;
+
+        var scale = 1 + _speakerLevel * SpeakerAmplitude;
+        SpeakerScale.ScaleX = scale;
+        SpeakerScale.ScaleY = scale;
+
+        if (!_speakerActive && _speakerLevel < 0.001)
+        {
+            SpeakerScale.ScaleX = 1;
+            SpeakerScale.ScaleY = 1;
+            _speakerLevel = 0;
+            _speakerRef = SpeakerRefFloor;
+            CompositionTarget.Rendering -= Speaker_OnRendering;
+            _speakerHooked = false;
+        }
     }
 
     private static bool IsWithinCheckBox(DependencyObject? source)
@@ -1090,6 +1191,12 @@ public partial class MainWindow : Window
         _lookupGeneration++;
         _timer.Stop();
         _cdMonitorTimer.Stop();
+        if (_speakerHooked)
+        {
+            CompositionTarget.Rendering -= Speaker_OnRendering;
+            _speakerHooked = false;
+        }
+        _systemMeter.Dispose();
         _audioPlayer.Dispose();
         _cdPlayer.Dispose();
     }
