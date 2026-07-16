@@ -13,6 +13,7 @@ public enum TrackSource
 public sealed class TrackInfo : INotifyPropertyChanged
 {
     private bool _isPlaying;
+    private bool _isChecked;
 
     public int Number { get; init; }
     public string Title { get; init; } = "Untitled";
@@ -35,6 +36,18 @@ public sealed class TrackInfo : INotifyPropertyChanged
         {
             if (_isPlaying == value) return;
             _isPlaying = value;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>Ticked by the user to choose what "Play selected" will play.</summary>
+    public bool IsChecked
+    {
+        get => _isChecked;
+        set
+        {
+            if (_isChecked == value) return;
+            _isChecked = value;
             OnPropertyChanged();
         }
     }

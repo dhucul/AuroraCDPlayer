@@ -90,12 +90,17 @@
         <DataTemplate DataType="{x:Type models:TrackInfo}">
             <Grid Height="48">
                 <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="30"/>
                     <ColumnDefinition Width="42"/>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="120"/>
                     <ColumnDefinition Width="58"/>
                 </Grid.ColumnDefinitions>
-                <Grid Grid.Column="0" VerticalAlignment="Center">
+                <CheckBox Grid.Column="0" Style="{StaticResource TrackCheck}"
+                          IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                          ToolTip="Include this track in Play selected"
+                          AutomationProperties.Name="Include this track"/>
+                <Grid Grid.Column="1" VerticalAlignment="Center">
                     <TextBlock Text="{Binding NumberText}" Foreground="#6F687D" FontSize="12" HorizontalAlignment="Center"/>
                     <TextBlock Text="&#xE768;" FontFamily="Segoe Fluent Icons" Foreground="{StaticResource AccentBrightBrush}" FontSize="14" HorizontalAlignment="Center">
                         <TextBlock.Style>
@@ -106,12 +111,12 @@
                         </TextBlock.Style>
                     </TextBlock>
                 </Grid>
-                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                <StackPanel Grid.Column="2" VerticalAlignment="Center">
                     <TextBlock Text="{Binding Title}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                     <TextBlock Text="{Binding Subtitle}" Foreground="{StaticResource MutedTextBrush}" FontSize="11" Margin="0,3,0,0"/>
                 </StackPanel>
-                <TextBlock Grid.Column="2" Text="{Binding Artist}" Foreground="#AAA3B9" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                <TextBlock Grid.Column="3" Text="{Binding DurationText}" Foreground="#766F84" FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                <TextBlock Grid.Column="3" Text="{Binding Artist}" Foreground="#AAA3B9" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Grid.Column="4" Text="{Binding DurationText}" Foreground="#766F84" FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Center"/>
             </Grid>
         </DataTemplate>
     </Window.Resources>
@@ -238,37 +243,54 @@
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
 
+                    <!-- The toolbar has its own row: as an Auto column beside the title it
+                         took its width first and left the title nothing to render into. -->
                     <Grid>
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                         <StackPanel>
-                            <TextBlock x:Name="LibraryTitle" Text="Your music" FontSize="26" FontWeight="SemiBold"/>
-                            <TextBlock x:Name="LibrarySubtitle" Text="WAV  ·  MP3  ·  FLAC  ·  AUDIO CD" Foreground="{StaticResource MutedTextBrush}" FontSize="11" FontWeight="SemiBold" Margin="0,6,0,0"/>
+                            <TextBlock x:Name="LibraryTitle" Text="Your music" FontSize="26" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                            <TextBlock x:Name="LibrarySubtitle" Text="WAV  ·  MP3  ·  FLAC  ·  AUDIO CD" Foreground="{StaticResource MutedTextBrush}" FontSize="11" FontWeight="SemiBold" Margin="0,6,0,0" TextTrimming="CharacterEllipsis"/>
                         </StackPanel>
-                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <!-- WrapPanel, not StackPanel: the drive picker is a fixed 210px, so at the
+                         window's minimum width this row wants ~613px in a ~526px cell. A
+                         horizontal StackPanel would be arranged at its desired width and paint
+                         out over the Now Playing panel; this wraps instead. -->
+                        <WrapPanel Grid.Row="1" HorizontalAlignment="Right" Margin="0,14,0,0">
                             <Button x:Name="AddMusicButton" Style="{StaticResource PillButton}" Content="＋  Add music" Click="AddMusic_Click" Margin="0,0,8,0"/>
                             <ComboBox x:Name="CdDrivePicker" Style="{StaticResource DrivePicker}" Margin="0,0,8,0" ToolTip="Optical drive" SelectionChanged="CdDrivePicker_SelectionChanged"/>
                             <Button x:Name="LoadCdButton" Style="{StaticResource PillButton}" Content="↻  Load CD" Click="LoadCd_Click"/>
                             <Button x:Name="PlaySelectedButton" Style="{StaticResource PillButton}" Content="▶  Play selected" Click="PlaySelected_Click"
-                                    Margin="8,0,0,0" IsEnabled="False" ToolTip="Play only the selected tracks"
+                                    Margin="8,0,0,0" IsEnabled="False" ToolTip="Play only the ticked tracks"
                                     AutomationProperties.Name="Play selected tracks"/>
-                        </StackPanel>
+                        </WrapPanel>
                     </Grid>
 
-                    <Grid Grid.Row="1" Margin="0,22,0,7">
+                    <!-- Left/right inset matches the ListViewItem template's Padding="14,10",
+                         so these headers line up with the row content beneath them. -->
+                    <Grid Grid.Row="1" Margin="14,18,14,7">
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="30"/>
                             <ColumnDefinition Width="42"/>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="120"/>
                             <ColumnDefinition Width="58"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0" Text="#" Foreground="#615A6C" FontSize="10" HorizontalAlignment="Center"/>
-                        <TextBlock Grid.Column="1" Text="T I T L E" Foreground="#615A6C" FontSize="10" FontWeight="Bold"/>
-                        <TextBlock Grid.Column="2" Text="ARTIST / SOURCE" Foreground="#615A6C" FontSize="10" FontWeight="Bold"/>
-                        <TextBlock Grid.Column="3" Text="T I M E" Foreground="#615A6C" FontSize="10" FontWeight="Bold" HorizontalAlignment="Right"/>
+                        <!-- Click, not Checked/Unchecked: those also fire when this box is put
+                             back in step with the rows, which would loop back onto them. -->
+                        <CheckBox x:Name="SelectAllCheck" Grid.Column="0" Style="{StaticResource TrackCheck}"
+                                  Click="SelectAllTracks_Click"
+                                  IsEnabled="False" ToolTip="Tick or untick every track"
+                                  AutomationProperties.Name="Select all tracks"/>
+                        <TextBlock Grid.Column="1" Text="#" Foreground="#615A6C" FontSize="10" HorizontalAlignment="Center"/>
+                        <TextBlock Grid.Column="2" Text="T I T L E" Foreground="#615A6C" FontSize="10" FontWeight="Bold"/>
+                        <TextBlock Grid.Column="3" Text="ARTIST / SOURCE" Foreground="#615A6C" FontSize="10" FontWeight="Bold"/>
+                        <TextBlock Grid.Column="4" Text="T I M E" Foreground="#615A6C" FontSize="10" FontWeight="Bold" HorizontalAlignment="Right"/>
                     </Grid>
 
                     <Grid Grid.Row="2">
-                        <ListView x:Name="TrackList" Style="{StaticResource TrackList}" MouseDoubleClick="TrackList_MouseDoubleClick" SelectionChanged="TrackList_SelectionChanged"/>
+                        <ListView x:Name="TrackList" Style="{StaticResource TrackList}" SelectionMode="Single"
+                                  MouseDoubleClick="TrackList_MouseDoubleClick" SelectionChanged="TrackList_SelectionChanged"
+                                  CheckBox.Checked="TrackCheck_Changed" CheckBox.Unchecked="TrackCheck_Changed"/>
                         <StackPanel x:Name="EmptyState" HorizontalAlignment="Center" VerticalAlignment="Center">
                             <TextBlock Text="&#xE8D6;" FontFamily="Segoe Fluent Icons" Foreground="#504759" FontSize="38" HorizontalAlignment="Center"/>
                             <TextBlock Text="Your track list is empty" Foreground="#8B8497" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,15,0,0"/>

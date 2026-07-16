@@ -42,6 +42,7 @@ public partial class MainWindow : Window
     private bool _isCdVolumeMode;
     private int _queuePosition = -1;
     private bool _isSelectionQueue;
+    private bool _isSyncingTicks;
     private TimeSpan? _lastCdPosition;
     private bool _cdMotionSeen;
     private int _cdStalledTicks;
@@ -58,6 +59,9 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         TrackList.ItemsSource = _tracks;
+        // Rebuilding the list replaces the rows the ticks live on, so the header box and
+        // the Play selected button have to be put back in step with whatever is there now.
+        _tracks.CollectionChanged += (_, _) => RefreshCheckedState();
 
         _audioPlayer.PlaybackEnded += (_, _) => Dispatcher.Invoke(HandleLocalPlaybackEnded);
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
@@ -304,12 +308,7 @@ public partial class MainWindow : Window
 
     private void PlaySelected_Click(object sender, RoutedEventArgs e)
     {
-        var selected = TrackList.SelectedItems
-            .OfType<TrackInfo>()
-            .Select(track => _tracks.IndexOf(track))
-            .Where(index => index >= 0)
-            .OrderBy(index => index)
-            .ToList();
+        var selected = CheckedTrackIndices();
         if (selected.Count == 0) return;
 
         _playQueue.Clear();
@@ -321,6 +320,54 @@ public partial class MainWindow : Window
         // PlayTrack rewrites the footer for the track, so the mode is announced after.
         SetStatus($"Playing {selected.Count} selected track{(selected.Count == 1 ? string.Empty : "s")}",
                   "Next and Previous stay within the selection");
+    }
+
+    /// <summary>Ticked tracks, already in list order.</summary>
+    private List<int> CheckedTrackIndices()
+    {
+        var indices = new List<int>();
+        for (var index = 0; index < _tracks.Count; index++)
+            if (_tracks[index].IsChecked) indices.Add(index);
+        return indices;
+    }
+
+    private void TrackCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_isSyncingTicks) return;
+        RefreshCheckedState();
+    }
+
+    private void SelectAllTracks_Click(object sender, RoutedEventArgs e)
+    {
+        // Read the rows rather than this box, so a mixed state offers "tick everything"
+        // instead of depending on which way a three-state toggle happens to turn.
+        SetAllTicks(_tracks.Any(track => !track.IsChecked));
+    }
+
+    private void SetAllTicks(bool ticked)
+    {
+        // Every row written here echoes back as a bubbled Checked, so without this the
+        // sweep would re-derive once per track and flicker through "mixed" on the way.
+        _isSyncingTicks = true;
+        foreach (var track in _tracks) track.IsChecked = ticked;
+        _isSyncingTicks = false;
+        RefreshCheckedState();
+    }
+
+    /// <summary>
+    /// Re-derives what the ticks drive: the Play selected button, and the header box's
+    /// all / none / mixed state.
+    /// </summary>
+    private void RefreshCheckedState()
+    {
+        var checkedCount = _tracks.Count(track => track.IsChecked);
+        PlaySelectedButton.IsEnabled = !_isLibraryBusy && !_isClosing && checkedCount > 0;
+        SelectAllCheck.IsEnabled = !_isLibraryBusy && !_isClosing && _tracks.Count > 0;
+        // The zero test has to come first: an empty list also satisfies
+        // checkedCount == _tracks.Count, and would show a ticked box over no tracks.
+        SelectAllCheck.IsChecked = checkedCount == 0 ? false
+            : checkedCount == _tracks.Count ? true
+            : null;
     }
 
     /// <summary>Rebuilds the queue as the whole list, leaving selection playback.</summary>
@@ -425,9 +472,7 @@ public partial class MainWindow : Window
         _currentIndex = index;
         var track = _tracks[index];
         track.IsPlaying = true;
-        // Moving the selection would destroy the very multi-selection being played, so
-        // during selection playback the row's own playing marker carries the cue.
-        if (!_isSelectionQueue) TrackList.SelectedIndex = index;
+        TrackList.SelectedIndex = index;
         TrackList.ScrollIntoView(track);
 
         NowTitle.Text = track.Title;
@@ -607,6 +652,9 @@ public partial class MainWindow : Window
 
     private void TrackList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
+        // Ticking a box twice in quick succession is still two clicks on the row, and
+        // must not be mistaken for "play the album from here".
+        if (e.OriginalSource is DependencyObject source && IsWithinCheckBox(source)) return;
         if (TrackList.SelectedIndex < 0) return;
         // Double-click means "play from here through the album", which leaves selection
         // playback behind.
@@ -616,7 +664,6 @@ public partial class MainWindow : Window
 
     private void TrackList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        PlaySelectedButton.IsEnabled = !_isLibraryBusy && !_isClosing && TrackList.SelectedItems.Count > 0;
         if (_currentIndex >= 0 || TrackList.SelectedItem is not TrackInfo track) return;
         FooterTitle.Text = track.Title;
         StatusText.Text = "Double-click to play";
@@ -682,6 +729,17 @@ public partial class MainWindow : Window
                           : !_cdEnded && (cdPlaying ?? _cdPlayer.IsPlaying));
         PlayPauseButton.Content = playing ? "Ⅱ" : "▶";
         PlayPauseButton.ToolTip = playing ? "Pause" : "Play";
+    }
+
+    private static bool IsWithinCheckBox(DependencyObject? source)
+    {
+        while (source is not null)
+        {
+            if (source is CheckBox) return true;
+            // Non-visuals (a Run inside a TextBlock, say) have no visual parent to walk.
+            source = source is Visual visual ? VisualTreeHelper.GetParent(visual) : null;
+        }
+        return false;
     }
 
     private void UpdateEmptyState() => EmptyState.Visibility = _tracks.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -827,7 +885,7 @@ public partial class MainWindow : Window
         LoadCdButton.IsEnabled = enabled;
         CdDrivePicker.IsEnabled = enabled && CdDrivePicker.Items.Count > 0;
         EjectButton.IsEnabled = enabled && _isCdLoaded;
-        PlaySelectedButton.IsEnabled = enabled && TrackList.SelectedItems.Count > 0;
+        RefreshCheckedState();
     }
 
     private bool IsAutoLoadRetryDue(string root) =>
