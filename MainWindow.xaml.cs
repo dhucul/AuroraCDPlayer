@@ -71,6 +71,11 @@ public partial class MainWindow : Window
     private int _discLastTrack;
     private string? _loadedCdRoot;
 
+    /// <summary>Fingerprint of the loaded disc's TOC, to catch a same-drive swap at play time.</summary>
+    private string? _loadedDiscSignature;
+    /// <summary>Set while a play-time disc check is in flight, so a second press cannot stack one.</summary>
+    private bool _verifyingDisc;
+
     // Now Playing disc bounce state (see Speaker_OnRendering).
     private readonly SystemAudioMeter _systemMeter = new();
     private bool _speakerHooked;
@@ -132,6 +137,7 @@ public partial class MainWindow : Window
             _cdPlayer.Close();
             _isCdLoaded = false;
             _loadedCdRoot = null;
+            _loadedDiscSignature = null;
             _currentIndex = -1;
             _tracks.Clear();
             SetLocalVolumeMode(true);
@@ -244,6 +250,7 @@ public partial class MainWindow : Window
             _discLastTrack = disc.LastTrackNumber;
             _isCdLoaded = true;
             _loadedCdRoot = selectedDrive.Root;
+            _loadedDiscSignature = disc.Toc is null ? null : CdDriveService.DiscSignature(disc.Toc);
             _knownMediaDrives.Add(selectedDrive.Root);
             _currentIndex = -1;
             SetLocalVolumeMode(false);
@@ -511,6 +518,96 @@ public partial class MainWindow : Window
     private void PlayTrack(int index, TimeSpan? position = null)
     {
         if (index < 0 || index >= _tracks.Count) return;
+
+        // A fresh CD start is the one moment the disc could have been swapped under us without
+        // the transport state proving otherwise (a swap needs an open tray, which stops play).
+        // Confirm which disc is actually in the drive before committing - reading the TOC costs
+        // nothing extra here, since starting playback spins the drive up anyway. Auto-advance,
+        // seeks and resumes all run while the drive still reports playing, so they skip this.
+        var isCdFreshStart = _tracks[index].Source == TrackSource.CompactDisc &&
+            _loadedDiscSignature is not null && _loadedCdRoot is not null &&
+            (_cdEnded || (!_cdPlayer.IsPlaying && !_cdPlayer.IsPaused));
+
+        if (isCdFreshStart)
+        {
+            // A check already in flight will decide what to play; don't stack another, and don't
+            // fall through to a play that would skip the check on the second press.
+            if (_verifyingDisc) return;
+            _verifyingDisc = true;
+            _ = VerifyDiscThenPlayAsync(index, position);
+            return;
+        }
+
+        PlayTrackCore(index, position);
+    }
+
+    /// <summary>
+    /// Reads the disc actually in the drive before a fresh CD play. If it is the one already
+    /// loaded, plays as asked; if a different disc was swapped in without the drive-monitor
+    /// catching it, reloads that disc and plays it from the start rather than the stale row.
+    /// </summary>
+    private async Task VerifyDiscThenPlayAsync(int index, TimeSpan? position)
+    {
+        try
+        {
+            var root = _loadedCdRoot;
+            var expected = _loadedDiscSignature;
+            if (root is null || expected is null)
+            {
+                if (index >= 0 && index < _tracks.Count) PlayTrackCore(index, position);
+                return;
+            }
+
+            var current = await Task.Run(() => CdDriveService.ReadDiscSignature(root));
+            if (_isClosing) return;
+
+            // Same disc, an unreadable TOC, or the disc was ejected/replaced while we asked:
+            // fall back to the play that was requested, if that row is still there.
+            if (current is null || !_isCdLoaded ||
+                !string.Equals(root, _loadedCdRoot, StringComparison.OrdinalIgnoreCase) ||
+                current.Equals(expected, StringComparison.Ordinal))
+            {
+                if (_isCdLoaded && index >= 0 && index < _tracks.Count &&
+                    _tracks[index].Source == TrackSource.CompactDisc)
+                    PlayTrackCore(index, position);
+                return;
+            }
+
+            // A different disc is in the drive than the one loaded. Load it, then play the top.
+            if (!TryBeginLibraryOperation(out var operation)) return;
+            try
+            {
+                var drives = await Task.Run(CdDriveService.GetCdDrives);
+                if (_isClosing) return;
+
+                var option = drives.FirstOrDefault(drive =>
+                    string.Equals(drive.Root, root, StringComparison.OrdinalIgnoreCase));
+                if (option is not null)
+                {
+                    CdDrivePicker.SelectedItem = option;
+                    SetStatus("Disc changed", option.DisplayName);
+                    var loaded = await LoadCdFromDriveAsync(option, showErrors: false);
+                    if (loaded && _tracks.Count > 0)
+                    {
+                        UseFullQueue(0);
+                        PlayTrackCore(0);
+                    }
+                }
+            }
+            finally
+            {
+                EndLibraryOperation(operation);
+            }
+        }
+        finally
+        {
+            _verifyingDisc = false;
+        }
+    }
+
+    private void PlayTrackCore(int index, TimeSpan? position = null)
+    {
+        if (index < 0 || index >= _tracks.Count) return;
         var track = _tracks[index];
 
         // Keep the cursor on whatever is actually being played. A track outside the
@@ -557,6 +654,16 @@ public partial class MainWindow : Window
             }
 
             SetCurrentTrack(index);
+            // Show the starting point at once. The CD poll loop holds off until the drive
+            // reaches the new track, so without this the slider and clock would sit on the
+            // previous track's elapsed time and then snap - reading as a stutter at the top
+            // of every track, and masking where the audio actually begins.
+            var startAt = position ?? TimeSpan.Zero;
+            if (!_isSeeking)
+            {
+                ProgressSlider.Value = Math.Min(startAt.TotalSeconds, ProgressSlider.Maximum);
+                ElapsedText.Text = FormatTime(startAt);
+            }
             UpdatePlayButton();
         }
         catch (Exception ex)
@@ -749,6 +856,7 @@ public partial class MainWindow : Window
             _cdPlayer.Close();
             _isCdLoaded = false;
             _loadedCdRoot = null;
+            _loadedDiscSignature = null;
             _tracks.Clear();
             LibraryTitle.Text = "Your music";
             LibrarySubtitle.Text = "WAV · MP3 · FLAC · AUDIO CD";
@@ -990,6 +1098,7 @@ public partial class MainWindow : Window
         _cdPlayer.Close();
         _isCdLoaded = false;
         _loadedCdRoot = null;
+        _loadedDiscSignature = null;
 
         if (_tracks.Any(track => track.Source == TrackSource.CompactDisc))
         {
@@ -1097,9 +1206,9 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Names the disc from MusicBrainz in the background. Deliberately not awaited: the
-    /// disc is already loaded and playable, and a machine with no route must cost nothing
-    /// but the request's own timeout.
+    /// Names the disc from the online providers in the background. Deliberately not awaited:
+    /// the disc is already loaded and playable, and a machine with no route must cost nothing
+    /// but the requests' own timeouts.
     /// </summary>
     private void QueueAlbumLookup(CdToc toc)
     {
@@ -1109,11 +1218,13 @@ public partial class MainWindow : Window
 
     private async Task LookupAlbumAsync(CdToc toc, long generation)
     {
-        var album = await MusicBrainzService.LookupAsync(toc);
+        var result = await CdMetadataLookup.LookupAsync(toc);
 
         // The disc may have been swapped, ejected or removed while the request was out.
-        if (album is null || _isClosing || generation != _lookupGeneration) return;
+        if (result is null || _isClosing || generation != _lookupGeneration) return;
         if (!_isCdLoaded) return;
+
+        var album = result.Album;
 
         var named = 0;
         foreach (var track in _tracks)
@@ -1129,7 +1240,7 @@ public partial class MainWindow : Window
         if (album.Album is not null) LibraryTitle.Text = album.Album;
         if (album.Album is not null || album.Artist is not null)
             LibrarySubtitle.Text = $"{(album.Artist ?? "Audio CD").ToUpperInvariant()} · {_tracks.Count} TRACKS";
-        SourceBadge.Text = "MUSICBRAINZ";
+        SourceBadge.Text = result.Source;
 
         // The now-playing panel was written from the numbered titles this just replaced.
         if (_currentIndex >= 0 && _currentIndex < _tracks.Count)
@@ -1140,7 +1251,7 @@ public partial class MainWindow : Window
             FooterTitle.Text = current.Title;
         }
 
-        SetStatus("Titles found online", $"{named} of {_tracks.Count} track(s) named from MusicBrainz");
+        SetStatus("Titles found online", $"{named} of {_tracks.Count} track(s) named from {result.Source}");
     }
 
     private void QueueProcessSessionVolume(double volume, bool expectCdMode)

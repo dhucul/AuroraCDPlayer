@@ -78,7 +78,7 @@ public static class MusicBrainzService
             if (!response.IsSuccessStatusCode) return null;
 
             var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-            return Parse(body, discId);
+            return Parse(body, discId, toc.TrackOffsets.Count);
         }
         catch (Exception ex) when (ex is HttpRequestException      // no route, DNS, TLS
                                       or TaskCanceledException     // the timeout elapsed
@@ -96,7 +96,50 @@ public static class MusicBrainzService
         }
     }
 
-    private static AlbumMetadata? Parse(string body, string discId)
+    /// <summary>
+    /// A tolerant fallback for when the exact disc id is not on file: MusicBrainz matches the
+    /// raw table of contents instead, which finds the same disc pressed slightly differently.
+    /// The medium is then chosen by track count, since these releases do not carry our disc id.
+    /// Same null-on-anything contract as <see cref="LookupAsync"/>.
+    /// </summary>
+    public static async Task<AlbumMetadata?> LookupFuzzyAsync(CdToc toc)
+    {
+        const int lbaToFrameOffset = 150;   // the same 2-second pre-gap ComputeDiscId measures from
+
+        // toc = firstTrack lastTrack leadout track1 track2 ... (all in sectors), joined with the
+        // '+' MusicBrainz reads as a separator - the offsets are the disc-id ones without the hash.
+        var sectors = new StringBuilder();
+        sectors.Append(toc.FirstTrack).Append('+').Append(toc.LastTrack);
+        sectors.Append('+').Append(toc.LeadOutOffset + lbaToFrameOffset);
+        foreach (var offset in toc.TrackOffsets)
+            sectors.Append('+').Append(offset + lbaToFrameOffset);
+
+        var url = $"https://musicbrainz.org/ws/2/discid/-?toc={sectors}&fmt=json&inc=artist-credits+recordings";
+
+        try
+        {
+            if (!NetworkInterface.GetIsNetworkAvailable()) return null;
+
+            using var response = await Http.GetAsync(url).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode) return null;
+
+            var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            // No disc id to match a medium on, so Parse selects it by track count.
+            return Parse(body, string.Empty, toc.TrackOffsets.Count);
+        }
+        catch (Exception ex) when (ex is HttpRequestException
+                                      or TaskCanceledException
+                                      or NetworkInformationException
+                                      or JsonException
+                                      or InvalidOperationException
+                                      or FormatException
+                                      or KeyNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    private static AlbumMetadata? Parse(string body, string discId, int expectedTrackCount)
     {
         using var json = JsonDocument.Parse(body);
         if (!json.RootElement.TryGetProperty("releases", out var releases) ||
@@ -118,6 +161,18 @@ public static class MusicBrainzService
                 break;
             }
 
+            // A fuzzy TOC match returns releases whose disc list never carries this disc id,
+            // so pick the medium whose track count matches the disc in the drive instead.
+            if (tracks.Count == 0)
+            {
+                foreach (var medium in media.EnumerateArray())
+                {
+                    if (MediumTrackCount(medium) != expectedTrackCount) continue;
+                    ReadTracks(medium, tracks);
+                    break;
+                }
+            }
+
             // Single-disc releases sometimes omit the disc list; fall back to the only medium.
             if (tracks.Count == 0 && media.GetArrayLength() == 1)
                 ReadTracks(media[0], tracks);
@@ -130,6 +185,11 @@ public static class MusicBrainzService
     private static bool MediumMatchesDisc(JsonElement medium, string discId) =>
         medium.TryGetProperty("discs", out var discs) &&
         discs.EnumerateArray().Any(disc => GetString(disc, "id") == discId);
+
+    private static int MediumTrackCount(JsonElement medium) =>
+        medium.TryGetProperty("tracks", out var list) && list.ValueKind == JsonValueKind.Array
+            ? list.GetArrayLength()
+            : -1;
 
     private static void ReadTracks(JsonElement medium, Dictionary<int, AlbumTrack> tracks)
     {

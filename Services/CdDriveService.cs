@@ -33,6 +33,14 @@ public sealed class CdDriveService : IDisposable
     /// </summary>
     private const int MaxTocTransfer = 0x8002;
 
+    /// <summary>
+    /// Gap between cueing the head to a track's start and asking for audio. A synchronous
+    /// seek can return just before a cold drive has fully locked on, and playing into that
+    /// unsettled state clips the first fraction of the track. Too short still clips; longer
+    /// only delays the start. Tune here if a start still sounds early or late.
+    /// </summary>
+    private const int SeekSettleMs = 120;
+
     private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(2);
     private readonly string _alias = $"aurora_cd_{Guid.NewGuid():N}";
     private readonly BlockingCollection<MciWorkItem> _mciQueue = new();
@@ -213,11 +221,18 @@ public sealed class CdDriveService : IDisposable
     private void PlayFromCore(int trackNumber, TimeSpan offset)
     {
         var start = ToTmsf(trackNumber, offset);
+        // Cue the drive to the start point and let it spin up and lock on before any audio
+        // is asked for. Firing "play from" straight at an idle or still-seeking drive makes
+        // it drop the first fraction of a second while the head is still settling, so the
+        // track is heard starting a moment past its beginning. A seek waits for the head to
+        // park exactly on the target; the play that follows then emits from the first frame.
+        Send($"seek {_alias} to {start}");
+        if (SeekSettleMs > 0) Thread.Sleep(SeekSettleMs);
         // A drive overshoots the end point by a few frames, so a bounded play parks just
         // inside the following track rather than at the tail of this one.
         Send(_stopBeforeTrack is null
-            ? $"play {_alias} from {start}"
-            : $"play {_alias} from {start} to {_stopBeforeTrack}:00:00:00");
+            ? $"play {_alias}"
+            : $"play {_alias} to {_stopBeforeTrack}:00:00:00");
     }
 
     public void Pause() => InvokeMci(() =>
@@ -424,6 +439,25 @@ public sealed class CdDriveService : IDisposable
         if (leadOut < 0 || offsets.Count == 0) return null;
         return new CdToc(firstTrack, lastTrack, leadOut, offsets);
     }
+
+    /// <summary>
+    /// A compact fingerprint of the disc in the drive right now, read straight from the TOC
+    /// without opening an MCI device. A disc swapped on the same drive letter keeps the drive
+    /// "ready", so readiness polling cannot see the change - comparing this can. Returns null
+    /// when the drive is empty or refuses the TOC, which must not be read as "disc changed".
+    /// </summary>
+    public static string? ReadDiscSignature(string driveRoot)
+    {
+        var toc = ReadToc(driveRoot);
+        return toc is null ? null : DiscSignature(toc);
+    }
+
+    /// <summary>
+    /// The same fingerprint built from a TOC already in hand, so a freshly loaded disc and a
+    /// later re-read of the same disc compare equal.
+    /// </summary>
+    public static string DiscSignature(CdToc toc) =>
+        $"{toc.FirstTrack}:{toc.LastTrack}:{toc.LeadOutOffset}:{string.Join(',', toc.TrackOffsets)}";
 
     private static CdTextData ReadCdText(string driveRoot)
     {
