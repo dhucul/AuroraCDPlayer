@@ -1251,7 +1251,7 @@ public partial class MainWindow : Window
             FooterTitle.Text = current.Title;
         }
 
-        SetStatus("Titles found online", $"{named} of {_tracks.Count} track(s) named from {result.Source}");
+        SetStatus("Titles found online", $"{named} of {_tracks.Count} track(s) named from {result.Detail}");
     }
 
     private void QueueProcessSessionVolume(double volume, bool expectCdMode)

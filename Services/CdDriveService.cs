@@ -429,9 +429,10 @@ public sealed class CdDriveService : IDisposable
         for (var offset = 4; offset + TocTrackDescriptorSize <= descriptor.Length; offset += TocTrackDescriptorSize)
         {
             var trackNumber = descriptor[offset + 2];
-            // Big-endian LBA in the last four bytes of the descriptor.
-            var address = (descriptor[offset + 4] << 24) | (descriptor[offset + 5] << 16) |
-                          (descriptor[offset + 6] << 8) | descriptor[offset + 7];
+            // Big-endian LBA in the last four bytes of the descriptor, past a firmware sign bug.
+            var address = NormalizeTocAddress(
+                (descriptor[offset + 4] << 24) | (descriptor[offset + 5] << 16) |
+                (descriptor[offset + 6] << 8) | descriptor[offset + 7]);
             if (trackNumber == LeadOutTrackNumber) leadOut = address;
             else if (trackNumber >= firstTrack && trackNumber <= lastTrack) offsets.Add(address);
         }
@@ -439,6 +440,15 @@ public sealed class CdDriveService : IDisposable
         if (leadOut < 0 || offsets.Count == 0) return null;
         return new CdToc(firstTrack, lastTrack, leadOut, offsets);
     }
+
+    /// <summary>
+    /// Some drive firmware reports a track or lead-out address as a small negative LBA - a sign
+    /// bug - where it means 0, which then throws the computed disc ids off from what every other
+    /// tool produces. Clamp those to 0. A value more negative than a plausible pre-gap is garbage
+    /// rather than a sign bug and is left as read, for the caller's own range checks to reject.
+    /// (Ported from OptiScan's ParseTocLBA.)
+    /// </summary>
+    private static int NormalizeTocAddress(int address) => address is >= -450 and < 0 ? 0 : address;
 
     /// <summary>
     /// A compact fingerprint of the disc in the drive right now, read straight from the TOC

@@ -146,6 +146,21 @@ public static class MusicBrainzService
             releases.GetArrayLength() == 0)
             return null;
 
+        // A fuzzy TOC lookup carries no disc id to match on. If the releases it returned
+        // disagree on what the album even is, it has not identified the disc - it has just
+        // listed everything with the same track count (25 unrelated albums, in one observed
+        // case). Naming the disc from a pile like that is a coin toss, so an ambiguous fuzzy
+        // result is treated as "not found". A genuine same-disc-different-pressing hit returns
+        // pressings of one album, all sharing a title, and still passes.
+        if (discId.Length == 0)
+        {
+            var titles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var candidate in releases.EnumerateArray())
+                if (GetString(candidate, "title") is { } title)
+                    titles.Add(title);
+            if (titles.Count > 1) return null;
+        }
+
         var release = releases[0];
         var album = GetString(release, "title");
         var artist = GetArtistCredit(release);
