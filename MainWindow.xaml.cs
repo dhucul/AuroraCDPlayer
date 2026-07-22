@@ -23,6 +23,15 @@ public partial class MainWindow : Window
     /// <summary>How close to a track's end a stall must be to count as the disc running out.</summary>
     private const double CdEndOfTrackToleranceSeconds = 2;
 
+    /// <summary>Normal playback/UI polling cadence.</summary>
+    private const int PlaybackPollMs = 300;
+
+    /// <summary>Short cadence used only near a software-managed CD track boundary.</summary>
+    private const int CdBoundaryPollMs = 50;
+
+    /// <summary>Remaining time at which Aurora begins watching closely for the track change.</summary>
+    private const double CdBoundaryWindowSeconds = 2;
+
     // Now Playing disc bounce — reacts to the PC's live audio output. See Speaker_OnRendering.
     /// <summary>Maximum extra scale at a full-level beat (~9%).</summary>
     private const double SpeakerAmplitude = 0.09;
@@ -98,7 +107,7 @@ public partial class MainWindow : Window
         _tracks.CollectionChanged += (_, _) => RefreshCheckedState();
 
         _audioPlayer.PlaybackEnded += (_, _) => Dispatcher.Invoke(HandleLocalPlaybackEnded);
-        _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+        _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(PlaybackPollMs) };
         _timer.Tick += Timer_Tick;
         _cdMonitorTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _cdMonitorTimer.Tick += CdMonitorTimer_Tick;
@@ -367,15 +376,13 @@ public partial class MainWindow : Window
 
     private void Repeat_Click(object sender, RoutedEventArgs e)
     {
-        // The boundedness of a disc play is fixed when the play is issued, so a disc
-        // already running would ignore this until it ran out. Re-issue the current track
-        // from where it has got to, under the new mode.
-        if (_currentIndex < 0 || _currentIndex >= _tracks.Count) return;
-        if (_tracks[_currentIndex].Source != TrackSource.CompactDisc) return;
-
-        var status = _cdPlayer.GetPlaybackStatus();
-        if (!status.IsPlaying || _cdEnded) return;
-        PlayTrack(_currentIndex, status.Position);
+        // Probe promptly whenever repeat changes, especially if the click lands just
+        // before a track boundary. This changes only the UI timer; it never sends a
+        // command to the drive, so toggling repeat cannot interrupt the audio. The next
+        // tick returns to the normal cadence unless a software-managed boundary is near.
+        var currentIsCd = _currentIndex >= 0 && _currentIndex < _tracks.Count &&
+                          _tracks[_currentIndex].Source == TrackSource.CompactDisc;
+        SetPlaybackPollInterval(currentIsCd);
     }
 
     private void PlaySelected_Click(object sender, RoutedEventArgs e)
@@ -635,13 +642,11 @@ public partial class MainWindow : Window
                 _audioPlayer.Stop();
                 SetLocalVolumeMode(false);
                 ResetCdPlaybackWatch();
-                // Bound the play only when the queue would otherwise run on past what
-                // was selected; a full run to the end of the disc stays gapless.
-                // Repeat always bounds: an unbounded play hands the disc to the drive
-                // until it runs out, and the drive walks into the next track on its own
-                // without ever telling us this one ended - so there is no moment at which
-                // the track could be played again.
-                var stopBefore = RepeatButton.IsChecked != true && QueueRunsToEndOfDisc()
+                // Bound only a selection that must stop before the next disc track.
+                // Repeat deliberately stays unbounded: some drives stutter throughout an
+                // MCI play that carries a hardware end point. The poll loop observes the
+                // track transition (or the final-track stall) and starts this track again.
+                var stopBefore = RepeatButton.IsChecked == true || QueueRunsToEndOfDisc()
                     ? (int?)null
                     : track.Number + 1;
                 _cdPlayer.PlayTrack(track.Number, position, stopBefore);
@@ -716,6 +721,7 @@ public partial class MainWindow : Window
 
         if (current.Source == TrackSource.File)
         {
+            SetPlaybackPollInterval(fast: false);
             var filePosition = _audioPlayer.Position;
             if (!_isSeeking) ProgressSlider.Value = Math.Min(filePosition.TotalSeconds, ProgressSlider.Maximum);
             ElapsedText.Text = FormatTime(filePosition);
@@ -740,17 +746,43 @@ public partial class MainWindow : Window
             _cdTrackConfirmed = true;
         }
 
-        // An unbounded play runs on through the disc on its own; follow where it went.
+        // An unbounded play runs on through the disc on its own. Under repeat, seeing
+        // the next track is the end signal; restart the requested track before adopting
+        // the drive's new position. With repeat off, adopt the transition only when it
+        // is exactly the next queued track. This matters after repeat is turned off in
+        // a sparse selection: the drive may have entered an unselected physical track.
         if (!_cdBounded && status.Track > 0 && status.Track != current.Number)
         {
+            if (RepeatButton.IsChecked == true)
+            {
+                PlayQueuePosition(_queuePosition);
+                return;
+            }
+
             var newIndex = FindTrackIndex(status.Track);
-            if (newIndex >= 0)
+            var nextQueuePosition = _queuePosition + 1;
+            var isExpectedNext = newIndex >= 0 && nextQueuePosition < _playQueue.Count &&
+                                 _playQueue[nextQueuePosition] == newIndex;
+            if (isExpectedNext)
             {
                 _cdRequestedTrack = status.Track;
-                var queued = _playQueue.IndexOf(newIndex);
-                if (queued >= 0) _queuePosition = queued;
+                _queuePosition = nextQueuePosition;
                 SetCurrentTrack(newIndex);
                 current = _tracks[_currentIndex];
+            }
+            else
+            {
+                // The drive ran somewhere outside the queue because repeat had made the
+                // play unbounded. Rejoin the selection, or stop the physical transport if
+                // the repeated item was the selection's final track.
+                if (nextQueuePosition < _playQueue.Count)
+                    PlayQueuePosition(nextQueuePosition);
+                else
+                {
+                    _cdPlayer.Stop();
+                    HandlePlaybackComplete();
+                }
+                return;
             }
         }
 
@@ -766,9 +798,25 @@ public partial class MainWindow : Window
             return;
         }
 
+        // Repeat needs the next physical track as its loop signal. A sparse selection
+        // also needs that signal after repeat is switched off, because its already-issued
+        // play is still unbounded and must be steered back into the queue at the boundary.
+        var needsManagedBoundary = RepeatButton.IsChecked == true ||
+                                   (!_cdBounded && !QueueRunsToEndOfDisc());
+        var nearManagedBoundary = needsManagedBoundary && status.IsPlaying && !status.IsPaused &&
+                                  current.Duration - status.Position <=
+                                  TimeSpan.FromSeconds(CdBoundaryWindowSeconds);
+        SetPlaybackPollInterval(nearManagedBoundary);
+
         if (!_isSeeking) ProgressSlider.Value = Math.Min(status.Position.TotalSeconds, ProgressSlider.Maximum);
         ElapsedText.Text = FormatTime(status.Position);
         UpdatePlayButton(status.IsPlaying);
+    }
+
+    private void SetPlaybackPollInterval(bool fast)
+    {
+        var interval = TimeSpan.FromMilliseconds(fast ? CdBoundaryPollMs : PlaybackPollMs);
+        if (_timer.Interval != interval) _timer.Interval = interval;
     }
 
     /// <summary>
@@ -901,6 +949,7 @@ public partial class MainWindow : Window
 
     private void StopPlayback()
     {
+        SetPlaybackPollInterval(fast: false);
         _audioPlayer.Stop();
         _cdPlayer.Stop();
         ResetCdPlaybackWatch();
@@ -925,6 +974,7 @@ public partial class MainWindow : Window
     /// <summary>Called once the queue is exhausted, for either source.</summary>
     private void HandlePlaybackComplete()
     {
+        SetPlaybackPollInterval(fast: false);
         var wasCd = _currentIndex >= 0 && _currentIndex < _tracks.Count &&
                     _tracks[_currentIndex].Source == TrackSource.CompactDisc;
 
