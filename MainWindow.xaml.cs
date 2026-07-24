@@ -75,6 +75,11 @@ public partial class MainWindow : Window
     private int _cdRequestedTrack;
     private bool _cdTrackConfirmed;
     private bool _cdBounded;
+    /// <summary>
+    /// True while the owner thread is seeking and starting a CD. Synchronous status calls
+    /// must be withheld during this window or they would queue behind the seek and block UI.
+    /// </summary>
+    private bool _isCdStarting;
 
     /// <summary>The disc's own last track number, data tracks included.</summary>
     private int _discLastTrack;
@@ -97,6 +102,9 @@ public partial class MainWindow : Window
     private long _volumeGeneration;
     private long _lookupGeneration;
     private string _driveSnapshotSignature = "<uninitialized>";
+
+    private bool PlaybackInteractionBlocked =>
+        _isCdStarting || _verifyingDisc || _isLibraryBusy || _isClosing;
 
     public MainWindow()
     {
@@ -294,6 +302,8 @@ public partial class MainWindow : Window
 
     private void PlayPause_Click(object sender, RoutedEventArgs e)
     {
+        if (PlaybackInteractionBlocked) return;
+
         if (_currentIndex < 0)
         {
             var index = TrackList.SelectedIndex >= 0 ? TrackList.SelectedIndex : 0;
@@ -329,11 +339,7 @@ public partial class MainWindow : Window
                 // The position stands still while the drive spins back up. Without a
                 // fresh baseline, resuming near the end of a track reads as a stall.
                 ResetCdPlaybackWatch();
-                // Take the track from the resume itself rather than from the row on
-                // screen: a pause taken mid-seek resumes where the drive was, not where
-                // the user had asked to go, and guessing wrong strands the tick loop.
-                var resumed = _cdPlayer.Resume();
-                if (resumed > 0) _cdRequestedTrack = resumed;
+                ResumeCdAsync();
             }
             else
             {
@@ -341,7 +347,9 @@ public partial class MainWindow : Window
             }
         }
 
-        UpdatePlayButton();
+        // An asynchronous CD start/resume already put the button into its pending state.
+        // Querying MCI here would queue behind that seek and make this handler synchronous again.
+        if (!PlaybackInteractionBlocked) UpdatePlayButton();
     }
 
     private void Previous_Click(object sender, RoutedEventArgs e)
@@ -387,6 +395,8 @@ public partial class MainWindow : Window
 
     private void PlaySelected_Click(object sender, RoutedEventArgs e)
     {
+        if (PlaybackInteractionBlocked) return;
+
         var selected = CheckedTrackIndices();
         if (selected.Count == 0) return;
 
@@ -394,11 +404,7 @@ public partial class MainWindow : Window
         _playQueue.AddRange(selected);
         _isSelectionQueue = true;
         _queuePosition = 0;
-        PlayTrack(_playQueue[0]);
-
-        // PlayTrack rewrites the footer for the track, so the mode is announced after.
-        SetStatus($"Playing {selected.Count} selected track{(selected.Count == 1 ? string.Empty : "s")}",
-                  "Next and Previous stay within the selection");
+        PlayTrack(_playQueue[0], announceSelection: true);
     }
 
     /// <summary>Ticked tracks, already in list order.</summary>
@@ -409,6 +415,10 @@ public partial class MainWindow : Window
             if (_tracks[index].IsChecked) indices.Add(index);
         return indices;
     }
+
+    private void SetSelectionPlaybackStatus() =>
+        SetStatus($"Playing {_playQueue.Count} selected track{(_playQueue.Count == 1 ? string.Empty : "s")}",
+                  "Next and Previous stay within the selection");
 
     private void TrackCheck_Changed(object sender, RoutedEventArgs e)
     {
@@ -447,8 +457,9 @@ public partial class MainWindow : Window
     private void RefreshCheckedState()
     {
         var checkedCount = _tracks.Count(track => track.IsChecked);
-        PlaySelectedButton.IsEnabled = !_isLibraryBusy && !_isClosing && checkedCount > 0;
-        SelectAllCheck.IsEnabled = !_isLibraryBusy && !_isClosing && _tracks.Count > 0;
+        var interactive = !PlaybackInteractionBlocked;
+        PlaySelectedButton.IsEnabled = interactive && checkedCount > 0;
+        SelectAllCheck.IsEnabled = interactive && _tracks.Count > 0;
         // The zero test has to come first: an empty list also satisfies
         // checkedCount == _tracks.Count, and would show a ticked box over no tracks.
         SelectAllCheck.IsChecked = checkedCount == 0 ? false
@@ -467,9 +478,29 @@ public partial class MainWindow : Window
 
     private void PlayQueuePosition(int queuePosition, TimeSpan? position = null)
     {
+        if (PlaybackInteractionBlocked) return;
         if (queuePosition < 0 || queuePosition >= _playQueue.Count) return;
         _queuePosition = queuePosition;
         PlayTrack(_playQueue[queuePosition], position);
+    }
+
+    /// <summary>
+    /// A requested queue move is provisional until the CD accepts its seek and play.
+    /// If that start fails, put navigation back on the track the UI still represents.
+    /// </summary>
+    private void RestoreQueueToCurrentTrack()
+    {
+        if (_currentIndex < 0 || _currentIndex >= _tracks.Count)
+        {
+            _queuePosition = -1;
+            return;
+        }
+
+        var currentPosition = _playQueue.IndexOf(_currentIndex);
+        if (currentPosition >= 0)
+            _queuePosition = currentPosition;
+        else
+            UseFullQueue(_currentIndex);
     }
 
     /// <summary>
@@ -522,9 +553,10 @@ public partial class MainWindow : Window
         return true;
     }
 
-    private void PlayTrack(int index, TimeSpan? position = null)
+    private void PlayTrack(int index, TimeSpan? position = null, bool announceSelection = false)
     {
         if (index < 0 || index >= _tracks.Count) return;
+        if (PlaybackInteractionBlocked) return;
 
         // A fresh CD start is the one moment the disc could have been swapped under us without
         // the transport state proving otherwise (a swap needs an open tray, which stops play).
@@ -541,11 +573,12 @@ public partial class MainWindow : Window
             // fall through to a play that would skip the check on the second press.
             if (_verifyingDisc) return;
             _verifyingDisc = true;
-            _ = VerifyDiscThenPlayAsync(index, position);
+            ApplyLibraryControlsEnabled(enabled: true);
+            _ = VerifyDiscThenPlayAsync(index, position, announceSelection);
             return;
         }
 
-        PlayTrackCore(index, position);
+        PlayTrackCore(index, position, announceSelection);
     }
 
     /// <summary>
@@ -553,7 +586,7 @@ public partial class MainWindow : Window
     /// loaded, plays as asked; if a different disc was swapped in without the drive-monitor
     /// catching it, reloads that disc and plays it from the start rather than the stale row.
     /// </summary>
-    private async Task VerifyDiscThenPlayAsync(int index, TimeSpan? position)
+    private async Task VerifyDiscThenPlayAsync(int index, TimeSpan? position, bool announceSelection)
     {
         try
         {
@@ -561,7 +594,8 @@ public partial class MainWindow : Window
             var expected = _loadedDiscSignature;
             if (root is null || expected is null)
             {
-                if (index >= 0 && index < _tracks.Count) PlayTrackCore(index, position);
+                if (index >= 0 && index < _tracks.Count)
+                    PlayTrackCore(index, position, announceSelection);
                 return;
             }
 
@@ -576,12 +610,12 @@ public partial class MainWindow : Window
             {
                 if (_isCdLoaded && index >= 0 && index < _tracks.Count &&
                     _tracks[index].Source == TrackSource.CompactDisc)
-                    PlayTrackCore(index, position);
+                    PlayTrackCore(index, position, announceSelection);
                 return;
             }
 
             // A different disc is in the drive than the one loaded. Load it, then play the top.
-            if (!TryBeginLibraryOperation(out var operation)) return;
+            if (!TryBeginLibraryOperation(out var operation, allowDiscVerification: true)) return;
             try
             {
                 var drives = await Task.Run(CdDriveService.GetCdDrives);
@@ -609,10 +643,11 @@ public partial class MainWindow : Window
         finally
         {
             _verifyingDisc = false;
+            if (!_isClosing) ApplyLibraryControlsEnabled(enabled: true);
         }
     }
 
-    private void PlayTrackCore(int index, TimeSpan? position = null)
+    private void PlayTrackCore(int index, TimeSpan? position = null, bool announceSelection = false)
     {
         if (index < 0 || index >= _tracks.Count) return;
         var track = _tracks[index];
@@ -649,20 +684,13 @@ public partial class MainWindow : Window
                 var stopBefore = RepeatButton.IsChecked == true || QueueRunsToEndOfDisc()
                     ? (int?)null
                     : track.Number + 1;
-                _cdPlayer.PlayTrack(track.Number, position, stopBefore);
-                // Only once the drive has taken the command: recording it first would
-                // leave the tick loop waiting for a track that was never played, and it
-                // waits forever.
-                _cdRequestedTrack = track.Number;
-                _cdBounded = stopBefore is not null;
-                QueueProcessSessionVolume(VolumeSlider.Value, expectCdMode: true);
+                StartCdTrackAsync(index, track, position, stopBefore, announceSelection);
+                return;
             }
 
             SetCurrentTrack(index);
-            // Show the starting point at once. The CD poll loop holds off until the drive
-            // reaches the new track, so without this the slider and clock would sit on the
-            // previous track's elapsed time and then snap - reading as a stutter at the top
-            // of every track, and masking where the audio actually begins.
+            if (announceSelection) SetSelectionPlaybackStatus();
+            // Keep the UI in step with an explicitly requested file position immediately.
             var startAt = position ?? TimeSpan.Zero;
             if (!_isSeeking)
             {
@@ -673,9 +701,93 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            RestoreQueueToCurrentTrack();
             SetStatus("Playback error", ex.Message);
             ShowMessage("This track could not be played", ex.Message);
         }
+    }
+
+    private async void StartCdTrackAsync(
+        int index,
+        TrackInfo track,
+        TimeSpan? position,
+        int? stopBefore,
+        bool announceSelection)
+    {
+        SetCdStarting(true);
+        UpdatePlayButton(cdPlaying: false);
+
+        try
+        {
+            await _cdPlayer.PlayTrackAsync(track.Number, position, stopBefore);
+            if (_isClosing) return;
+
+            // Only once the drive has taken both commands: recording this first would
+            // leave the tick loop waiting for a track that was never played.
+            _cdRequestedTrack = track.Number;
+            _cdBounded = stopBefore is not null;
+            QueueProcessSessionVolume(VolumeSlider.Value, expectCdMode: true);
+            SetCurrentTrack(index);
+            if (announceSelection) SetSelectionPlaybackStatus();
+
+            var startAt = position ?? TimeSpan.Zero;
+            if (!_isSeeking)
+            {
+                ProgressSlider.Value = Math.Min(startAt.TotalSeconds, ProgressSlider.Maximum);
+                ElapsedText.Text = FormatTime(startAt);
+            }
+        }
+        catch (Exception ex)
+        {
+            // A pending owner-thread command can complete while the window is closing.
+            // Still observe its exception, but never try to present UI during teardown.
+            if (!_isClosing)
+            {
+                RestoreQueueToCurrentTrack();
+                SetStatus("Playback error", ex.Message);
+                ShowMessage("This track could not be played", ex.Message);
+            }
+        }
+        finally
+        {
+            SetCdStarting(false);
+            if (!_isClosing) UpdatePlayButton();
+        }
+    }
+
+    private async void ResumeCdAsync()
+    {
+        SetCdStarting(true);
+        UpdatePlayButton(cdPlaying: false);
+
+        try
+        {
+            // Take the track from the resume itself rather than from the row on screen:
+            // a pause taken mid-seek resumes where the drive had got to, and guessing
+            // wrong strands the tick loop waiting for a track that is never played.
+            var resumed = await _cdPlayer.ResumeAsync();
+            if (!_isClosing && resumed > 0) _cdRequestedTrack = resumed;
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosing)
+            {
+                SetStatus("Playback error", ex.Message);
+                ShowMessage("This track could not be resumed", ex.Message);
+            }
+        }
+        finally
+        {
+            SetCdStarting(false);
+            if (!_isClosing) UpdatePlayButton();
+        }
+    }
+
+    private void SetCdStarting(bool starting)
+    {
+        _isCdStarting = starting;
+        if (_isClosing) return;
+        ApplyLibraryControlsEnabled(enabled: true);
     }
 
     private void SetCurrentTrack(int index)
@@ -717,6 +829,7 @@ public partial class MainWindow : Window
         }
 
         if (_currentIndex < 0 || _currentIndex >= _tracks.Count) return;
+        if (_isCdStarting) return;
         var current = _tracks[_currentIndex];
 
         if (current.Source == TrackSource.File)
@@ -868,7 +981,7 @@ public partial class MainWindow : Window
     private void ProgressSlider_PreviewMouseUp(object sender, MouseButtonEventArgs e)
     {
         _isSeeking = false;
-        if (_currentIndex < 0) return;
+        if (_currentIndex < 0 || PlaybackInteractionBlocked) return;
         var position = TimeSpan.FromSeconds(ProgressSlider.Value);
         var current = _tracks[_currentIndex];
         if (current.Source == TrackSource.File)
@@ -924,6 +1037,7 @@ public partial class MainWindow : Window
 
     private void TrackList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
+        if (PlaybackInteractionBlocked) return;
         // Ticking a box twice in quick succession is still two clicks on the row, and
         // must not be mistaken for "play the album from here".
         if (e.OriginalSource is DependencyObject source && IsWithinCheckBox(source)) return;
@@ -1087,14 +1201,15 @@ public partial class MainWindow : Window
 
     private async Task DetectCdsAsync(bool loadExistingDisc)
     {
-        if (_isDetectingCd || _isLibraryBusy || _isClosing) return;
+        if (_isDetectingCd || PlaybackInteractionBlocked) return;
         _isDetectingCd = true;
         var observedGeneration = _operationGeneration;
 
         try
         {
             var drives = await Task.Run(CdDriveService.GetCdDrives);
-            if (_isClosing || _isLibraryBusy || observedGeneration != _operationGeneration) return;
+            if (PlaybackInteractionBlocked ||
+                observedGeneration != _operationGeneration) return;
 
             RefreshCdDrives(drives);
             var mediaDrives = drives
@@ -1177,7 +1292,7 @@ public partial class MainWindow : Window
         CdDrivePicker.ItemsSource = drives;
         // A refresh can land mid-load; it must not re-enable what a library
         // operation deliberately disabled.
-        CdDrivePicker.IsEnabled = !_isLibraryBusy && !_isClosing && drives.Count > 0;
+        CdDrivePicker.IsEnabled = !PlaybackInteractionBlocked && drives.Count > 0;
 
         if (previousRoot is not null && drives.Any(drive => drive.Root.Equals(previousRoot, StringComparison.OrdinalIgnoreCase)))
         {
@@ -1191,9 +1306,10 @@ public partial class MainWindow : Window
         CdDrivePicker.ToolTip = (CdDrivePicker.SelectedItem as CdDriveOption)?.DisplayName ?? "No optical drive detected";
     }
 
-    private bool TryBeginLibraryOperation(out long operation)
+    private bool TryBeginLibraryOperation(out long operation, bool allowDiscVerification = false)
     {
-        if (_isLibraryBusy || _isClosing)
+        if (_isLibraryBusy || _isCdStarting || _isClosing ||
+            (_verifyingDisc && !allowDiscVerification))
         {
             operation = 0;
             return false;
@@ -1214,10 +1330,17 @@ public partial class MainWindow : Window
 
     private void ApplyLibraryControlsEnabled(bool enabled)
     {
-        AddMusicButton.IsEnabled = enabled;
-        LoadCdButton.IsEnabled = enabled;
-        CdDrivePicker.IsEnabled = enabled && CdDrivePicker.Items.Count > 0;
-        EjectButton.IsEnabled = enabled && _isCdLoaded;
+        var interactive = enabled && !PlaybackInteractionBlocked;
+        AddMusicButton.IsEnabled = interactive;
+        LoadCdButton.IsEnabled = interactive;
+        CdDrivePicker.IsEnabled = interactive && CdDrivePicker.Items.Count > 0;
+        EjectButton.IsEnabled = interactive && _isCdLoaded;
+        PlayPauseButton.IsEnabled = interactive;
+        PreviousButton.IsEnabled = interactive;
+        NextButton.IsEnabled = interactive;
+        RepeatButton.IsEnabled = interactive;
+        ProgressSlider.IsEnabled = interactive;
+        TrackList.IsEnabled = interactive;
         RefreshCheckedState();
     }
 

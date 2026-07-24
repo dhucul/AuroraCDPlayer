@@ -34,10 +34,11 @@ public sealed class CdDriveService : IDisposable
     private const int MaxTocTransfer = 0x8002;
 
     /// <summary>
-    /// Gap between cueing the head to a track's start and asking for audio. A synchronous
-    /// seek can return just before a cold drive has fully locked on, and playing into that
-    /// unsettled state clips the first fraction of the track. Too short still clips; longer
-    /// only delays the start. Tune here if a start still sounds early or late.
+    /// Gap between a completed seek and asking for audio. Waiting for the MCI seek makes
+    /// the cue deterministic, but some drives return just before the head has fully locked
+    /// on. Playing into that unsettled state clips the first fraction of the track. Too
+    /// short still clips; longer only delays the start. Tune here if a start still sounds
+    /// early or late.
     /// </summary>
     private const int SeekSettleMs = 120;
 
@@ -207,9 +208,9 @@ public sealed class CdDriveService : IDisposable
     /// on into the rest of the disc. Null - or a track past the last one - plays through
     /// to the end of the disc, which is the drive's own gapless path.
     /// </param>
-    public void PlayTrack(int trackNumber, TimeSpan? offset = null, int? stopBeforeTrack = null)
+    public Task PlayTrackAsync(int trackNumber, TimeSpan? offset = null, int? stopBeforeTrack = null)
     {
-        InvokeMci(() =>
+        return InvokeMciAsync(() =>
         {
             EnsureOpen();
             _isPaused = false;
@@ -222,11 +223,12 @@ public sealed class CdDriveService : IDisposable
     {
         var start = ToTmsf(trackNumber, offset);
         // Cue the drive to the start point and let it spin up and lock on before any audio
-        // is asked for. Firing "play from" straight at an idle or still-seeking drive makes
-        // it drop the first fraction of a second while the head is still settling, so the
-        // track is heard starting a moment past its beginning. A seek waits for the head to
-        // park exactly on the target; the play that follows then emits from the first frame.
-        Send($"seek {_alias} to {start}");
+        // is asked for. MCI commands normally return as soon as the driver accepts them;
+        // without "wait", the fixed settle delay can expire while a slow seek is still in
+        // progress and the following play races it. That race can leave some drive/driver
+        // combinations stuttering until the MCI device is reopened. Waiting makes replay,
+        // Previous and resume start only after the head has actually reached the target.
+        Send($"seek {_alias} to {start} wait");
         if (SeekSettleMs > 0) Thread.Sleep(SeekSettleMs);
         // A drive overshoots the end point by a few frames, so a bounded play parks just
         // inside the following track rather than at the tail of this one.
@@ -253,7 +255,7 @@ public sealed class CdDriveService : IDisposable
     /// seeking captures wherever the drive had got to, and a caller that assumes
     /// otherwise will sit waiting for a track that is never played.
     /// </summary>
-    public int Resume() => InvokeMci(() =>
+    public Task<int> ResumeAsync() => InvokeMciAsync(() =>
     {
         if (!_opened || !_isPaused) return 0;
         _isPaused = false;
@@ -645,6 +647,33 @@ public sealed class CdDriveService : IDisposable
         action();
         return null;
     });
+
+    /// <summary>
+    /// Queues a command without making its caller wait. Long physical operations such as a
+    /// seek can then stay on the device's owner thread without freezing the WPF UI thread.
+    /// </summary>
+    private Task InvokeMciAsync(Action action) => InvokeMciAsync<object?>(() =>
+    {
+        action();
+        return null;
+    });
+
+    private async Task<T> InvokeMciAsync<T>(Func<T> action)
+    {
+        if (Thread.CurrentThread == _mciThread) return action();
+
+        MciWorkItem item;
+        lock (_disposeGate)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(CdDriveService));
+            item = new MciWorkItem(
+                () => action(),
+                new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously));
+            _mciQueue.Add(item);
+        }
+
+        return (T)(await item.Completion.Task.ConfigureAwait(false))!;
+    }
 
     public void Dispose()
     {
