@@ -1340,7 +1340,13 @@ public partial class MainWindow : Window
         NextButton.IsEnabled = interactive;
         RepeatButton.IsEnabled = interactive;
         ProgressSlider.IsEnabled = interactive;
-        TrackList.IsEnabled = interactive;
+        // Disabling a WPF ListView lets the Windows theme replace its transparent
+        // surface with the native disabled background. During the CD seek that paints
+        // the library half of the window solid white, especially when Return started
+        // playback from a focused row. Keep its visual tree enabled and lock pointer
+        // input instead; every playback entry point also checks the interaction gate.
+        TrackList.IsEnabled = true;
+        TrackList.IsHitTestVisible = interactive;
         RefreshCheckedState();
     }
 
