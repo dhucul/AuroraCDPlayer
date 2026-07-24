@@ -109,7 +109,8 @@ public static class GnuDbService
         return StatusCode(lines[0]) switch
         {
             200 => ParseCandidate(SkipCode(lines[0])),                       // exact match, on the status line
-            210 or 211 => lines.Count > 1 ? ParseCandidate(lines[1]) : null, // multiple/inexact: take the first
+            210 => lines.Count > 1 ? ParseCandidate(lines[1]) : null,        // multiple exact matches
+            211 => null,                                                     // inexact matches are ambiguous
             _ => null                                                        // 202 no match, or an error
         };
     }

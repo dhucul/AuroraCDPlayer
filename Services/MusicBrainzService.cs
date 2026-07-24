@@ -154,11 +154,14 @@ public static class MusicBrainzService
         // pressings of one album, all sharing a title, and still passes.
         if (discId.Length == 0)
         {
-            var titles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var identities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var candidate in releases.EnumerateArray())
-                if (GetString(candidate, "title") is { } title)
-                    titles.Add(title);
-            if (titles.Count > 1) return null;
+            {
+                var title = GetString(candidate, "title");
+                if (string.IsNullOrWhiteSpace(title)) return null;
+                identities.Add($"{title}\u001F{GetArtistCredit(candidate) ?? string.Empty}");
+            }
+            if (identities.Count != 1) return null;
         }
 
         var release = releases[0];

@@ -40,16 +40,23 @@ public sealed class AudioPlayerService : IDisposable
     public void Stop()
     {
         _stopRequested = true;
-        if (_output is not null)
+
+        var output = _output;
+        var reader = _reader;
+        _output = null;
+        _reader = null;
+
+        if (output is not null)
         {
-            _output.PlaybackStopped -= OnPlaybackStopped;
-            _output.Stop();
-            _output.Dispose();
-            _output = null;
+            output.PlaybackStopped -= OnPlaybackStopped;
+            try { output.Stop(); }
+            catch { /* The audio endpoint may already be unavailable. */ }
+            try { output.Dispose(); }
+            catch { /* Best-effort teardown. */ }
         }
 
-        _reader?.Dispose();
-        _reader = null;
+        try { reader?.Dispose(); }
+        catch { /* Best-effort teardown. */ }
     }
 
     public void Seek(TimeSpan position)
@@ -76,8 +83,12 @@ public sealed class AudioPlayerService : IDisposable
 
     private void OnPlaybackStopped(object? sender, StoppedEventArgs e)
     {
-        if (!_stopRequested && e.Exception is null)
-            PlaybackEnded?.Invoke(this, EventArgs.Empty);
+        if (!ReferenceEquals(sender, _output) ||
+            _stopRequested ||
+            e.Exception is not null)
+            return;
+
+        PlaybackEnded?.Invoke(this, EventArgs.Empty);
     }
 
     public void Dispose() => Stop();

@@ -62,6 +62,7 @@ public partial class MainWindow : Window
     private bool _isSeeking;
     private bool _isCdLoaded;
     private bool _isLibraryBusy;
+    private bool _pendingLocalAdvance;
     private bool _isDetectingCd;
     private bool _isClosing;
     private bool _isCdVolumeMode;
@@ -336,10 +337,10 @@ public partial class MainWindow : Window
             }
             else if (_cdPlayer.IsPaused)
             {
-                // The position stands still while the drive spins back up. Without a
-                // fresh baseline, resuming near the end of a track reads as a stall.
-                ResetCdPlaybackWatch();
-                ResumeCdAsync();
+                // Re-enter through verified play rather than trusting the in-memory paused
+                // flag: a physical tray swap does not clear that flag in the MCI service.
+                var pausedPosition = _cdPlayer.GetPosition().Position;
+                PlayTrack(_currentIndex, pausedPosition);
             }
             else
             {
@@ -561,11 +562,12 @@ public partial class MainWindow : Window
         // A fresh CD start is the one moment the disc could have been swapped under us without
         // the transport state proving otherwise (a swap needs an open tray, which stops play).
         // Confirm which disc is actually in the drive before committing - reading the TOC costs
-        // nothing extra here, since starting playback spins the drive up anyway. Auto-advance,
-        // seeks and resumes all run while the drive still reports playing, so they skip this.
+        // nothing extra here, since starting playback spins the drive up anyway. Auto-advance
+        // and seeks while actively playing skip this; paused playback deliberately re-enters
+        // here because a physical tray swap does not clear the service's paused flag.
         var isCdFreshStart = _tracks[index].Source == TrackSource.CompactDisc &&
             _loadedDiscSignature is not null && _loadedCdRoot is not null &&
-            (_cdEnded || (!_cdPlayer.IsPlaying && !_cdPlayer.IsPaused));
+            (_cdEnded || !_cdPlayer.IsPlaying);
 
         if (isCdFreshStart)
         {
@@ -676,7 +678,7 @@ public partial class MainWindow : Window
             {
                 _audioPlayer.Stop();
                 SetLocalVolumeMode(false);
-                ResetCdPlaybackWatch();
+                ResetCdPlaybackWatch(position);
                 // Bound only a selection that must stop before the next disc track.
                 // Repeat deliberately stays unbounded: some drives stutter throughout an
                 // MCI play that carries a hardware end point. The poll loop observes the
@@ -755,34 +757,6 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void ResumeCdAsync()
-    {
-        SetCdStarting(true);
-        UpdatePlayButton(cdPlaying: false);
-
-        try
-        {
-            // Take the track from the resume itself rather than from the row on screen:
-            // a pause taken mid-seek resumes where the drive had got to, and guessing
-            // wrong strands the tick loop waiting for a track that is never played.
-            var resumed = await _cdPlayer.ResumeAsync();
-            if (!_isClosing && resumed > 0) _cdRequestedTrack = resumed;
-        }
-        catch (Exception ex)
-        {
-            if (!_isClosing)
-            {
-                SetStatus("Playback error", ex.Message);
-                ShowMessage("This track could not be resumed", ex.Message);
-            }
-        }
-        finally
-        {
-            SetCdStarting(false);
-            if (!_isClosing) UpdatePlayButton();
-        }
-    }
-
     private void SetCdStarting(bool starting)
     {
         _isCdStarting = starting;
@@ -851,7 +825,13 @@ public partial class MainWindow : Window
         // reports is still the previous one and must not be acted on.
         if (!_cdTrackConfirmed)
         {
-            if (status.Track != _cdRequestedTrack)
+            var crossedBoundaryAfterSeek =
+                _lastCdPosition is { } startedAt &&
+                status.Track > _cdRequestedTrack &&
+                current.Duration - startedAt <=
+                    TimeSpan.FromSeconds(CdBoundaryWindowSeconds);
+
+            if (status.Track != _cdRequestedTrack && !crossedBoundaryAfterSeek)
             {
                 UpdatePlayButton(status.IsPlaying);
                 return;
@@ -960,10 +940,10 @@ public partial class MainWindow : Window
     /// Forgets what the disc was doing, so the polls that follow a play, resume or
     /// seek are not mistaken for the end of the disc.
     /// </summary>
-    private void ResetCdPlaybackWatch()
+    private void ResetCdPlaybackWatch(TimeSpan? startingPosition = null)
     {
-        _lastCdPosition = null;
-        _cdMotionSeen = false;
+        _lastCdPosition = startingPosition;
+        _cdMotionSeen = startingPosition is not null;
         _cdStalledTicks = 0;
         _cdEnded = false;
         _cdTrackConfirmed = false;
@@ -1063,6 +1043,7 @@ public partial class MainWindow : Window
 
     private void StopPlayback()
     {
+        _pendingLocalAdvance = false;
         SetPlaybackPollInterval(fast: false);
         _audioPlayer.Stop();
         _cdPlayer.Stop();
@@ -1081,6 +1062,13 @@ public partial class MainWindow : Window
     {
         if (_currentIndex < 0 || _currentIndex >= _tracks.Count) return;
         if (_tracks[_currentIndex].Source != TrackSource.File) return;
+
+        if (PlaybackInteractionBlocked)
+        {
+            if (!_isClosing) _pendingLocalAdvance = true;
+            return;
+        }
+
         if (AdvanceQueue()) return;
         HandlePlaybackComplete();
     }
@@ -1326,6 +1314,12 @@ public partial class MainWindow : Window
         if (operation != _operationGeneration) return;
         _isLibraryBusy = false;
         if (!_isClosing) ApplyLibraryControlsEnabled(true);
+
+        if (_pendingLocalAdvance && !PlaybackInteractionBlocked)
+        {
+            _pendingLocalAdvance = false;
+            HandleLocalPlaybackEnded();
+        }
     }
 
     private void ApplyLibraryControlsEnabled(bool enabled)

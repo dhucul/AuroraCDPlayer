@@ -249,22 +249,6 @@ public sealed class CdDriveService : IDisposable
         _isPaused = true;
     });
 
-    /// <summary>
-    /// Resumes, and reports the track it actually resumed into. That is not necessarily
-    /// the track the caller last asked for: a pause taken while the drive was still
-    /// seeking captures wherever the drive had got to, and a caller that assumes
-    /// otherwise will sit waiting for a track that is never played.
-    /// </summary>
-    public Task<int> ResumeAsync() => InvokeMciAsync(() =>
-    {
-        if (!_opened || !_isPaused) return 0;
-        _isPaused = false;
-        // Reuses the active end point, so resuming inside a selection does not let the
-        // disc run on past the track that was chosen.
-        PlayFromCore(_pausedTrack, _pausedPosition);
-        return _pausedTrack;
-    });
-
     public void Stop() => InvokeMci(() =>
     {
         _isPaused = false;
