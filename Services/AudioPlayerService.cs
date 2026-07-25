@@ -10,6 +10,7 @@ public sealed class AudioPlayerService : IDisposable
     private bool _stopRequested;
 
     public event EventHandler? PlaybackEnded;
+    public event Action<Exception>? PlaybackFailed;
 
     public bool IsPlaying => _output?.PlaybackState == PlaybackState.Playing;
     public bool IsPaused => _output?.PlaybackState == PlaybackState.Paused;
@@ -26,12 +27,20 @@ public sealed class AudioPlayerService : IDisposable
     public void Play(string filePath)
     {
         Stop();
-        _stopRequested = false;
-        _reader = CreateReader(filePath);
-        _output = new WaveOutEvent { DesiredLatency = 120, Volume = Volume };
-        _output.PlaybackStopped += OnPlaybackStopped;
-        _output.Init(_reader);
-        _output.Play();
+        try
+        {
+            _stopRequested = false;
+            _reader = CreateReader(filePath);
+            _output = new WaveOutEvent { DesiredLatency = 120, Volume = Volume };
+            _output.PlaybackStopped += OnPlaybackStopped;
+            _output.Init(_reader);
+            _output.Play();
+        }
+        catch
+        {
+            Stop();
+            throw;
+        }
     }
 
     public void Pause() => _output?.Pause();
@@ -84,9 +93,15 @@ public sealed class AudioPlayerService : IDisposable
     private void OnPlaybackStopped(object? sender, StoppedEventArgs e)
     {
         if (!ReferenceEquals(sender, _output) ||
-            _stopRequested ||
-            e.Exception is not null)
+            _stopRequested)
             return;
+
+        if (e.Exception is { } error)
+        {
+            Stop();
+            PlaybackFailed?.Invoke(error);
+            return;
+        }
 
         PlaybackEnded?.Invoke(this, EventArgs.Empty);
     }

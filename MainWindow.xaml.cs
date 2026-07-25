@@ -116,6 +116,8 @@ public partial class MainWindow : Window
         _tracks.CollectionChanged += (_, _) => RefreshCheckedState();
 
         _audioPlayer.PlaybackEnded += (_, _) => Dispatcher.Invoke(HandleLocalPlaybackEnded);
+        _audioPlayer.PlaybackFailed += error =>
+            Dispatcher.Invoke(() => HandleLocalPlaybackFailed(error));
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(PlaybackPollMs) };
         _timer.Tick += Timer_Tick;
         _cdMonitorTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
@@ -881,7 +883,9 @@ public partial class MainWindow : Window
 
         // A bounded play overshoots by a few frames and parks just inside the following
         // track, so the reported track passing the requested one ends the segment.
-        var segmentEnded = (_cdBounded && status.Track != _cdRequestedTrack) ||
+        // A failed or stale MCI position query reports track 0 (or a lower track).
+        // A bounded segment only ends once the drive has crossed into a later one.
+        var segmentEnded = (_cdBounded && status.Track > _cdRequestedTrack) ||
                            IsCdPlaybackFinished(status, current);
 
         if (segmentEnded)
@@ -1071,6 +1075,19 @@ public partial class MainWindow : Window
 
         if (AdvanceQueue()) return;
         HandlePlaybackComplete();
+    }
+
+    private void HandleLocalPlaybackFailed(Exception error)
+    {
+        if (_isClosing) return;
+
+        if (_currentIndex >= 0 && _currentIndex < _tracks.Count &&
+            _tracks[_currentIndex].Source == TrackSource.File)
+            _tracks[_currentIndex].IsPlaying = false;
+
+        SetStatus("Playback error", error.Message);
+        ShowMessage("This track could not be played", error.Message);
+        UpdatePlayButton();
     }
 
     /// <summary>Called once the queue is exhausted, for either source.</summary>
@@ -1438,8 +1455,10 @@ public partial class MainWindow : Window
         for (var attempt = 0; attempt < 12; attempt++)
         {
             if (_isClosing || generation != _volumeGeneration || _isCdVolumeMode != expectCdMode) return;
-            if (ProcessAudioSessionService.SetCurrentProcessVolume(volume) > 0) return;
-            await Task.Delay(125);
+            // Keep applying through the whole creation window. An older WaveOut/MCI
+            // session can match first, before the new CD render session exists.
+            ProcessAudioSessionService.SetCurrentProcessVolume(volume);
+            if (attempt < 11) await Task.Delay(125);
         }
     }
 

@@ -87,8 +87,11 @@ public sealed class SystemAudioMeter : IDisposable
 
     private void OnDataAvailable(object? sender, WaveInEventArgs e)
     {
-        var format = _capture?.WaveFormat;
-        if (format is null) return;
+        if (sender is not WasapiLoopbackCapture capture ||
+            !ReferenceEquals(capture, Volatile.Read(ref _capture)))
+            return;
+
+        var format = capture.WaveFormat;
 
         double sumSquares = 0;
         var count = 0;
@@ -122,6 +125,12 @@ public sealed class SystemAudioMeter : IDisposable
 
     private void OnRecordingStopped(object? sender, StoppedEventArgs e)
     {
+        if (sender is not WasapiLoopbackCapture stopped ||
+            !ReferenceEquals(
+                Interlocked.CompareExchange(ref _capture, null, stopped),
+                stopped))
+            return;
+
         // Fires on an unexpected stop — the output device was toggled, disabled, or changed
         // (our own Stop() unsubscribes first, so it never lands here). Tear the dead capture
         // down so a later Start()/Restart() re-acquires cleanly; the atomic exchange stops a
@@ -129,11 +138,9 @@ public sealed class SystemAudioMeter : IDisposable
         // to avoid re-entering it. Re-acquisition is driven by the Timer_Tick loop.
         IsRunning = false;
         Volatile.Write(ref _level, 0f);
-        var capture = Interlocked.Exchange(ref _capture, null);
-        if (capture is null) return;
-        capture.DataAvailable -= OnDataAvailable;
-        capture.RecordingStopped -= OnRecordingStopped;
-        Task.Run(() => { try { capture.Dispose(); } catch { /* best-effort */ } });
+        stopped.DataAvailable -= OnDataAvailable;
+        stopped.RecordingStopped -= OnRecordingStopped;
+        Task.Run(() => { try { stopped.Dispose(); } catch { /* best-effort */ } });
     }
 
     public void Dispose() => Stop();

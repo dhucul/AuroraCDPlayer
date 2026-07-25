@@ -14,18 +14,38 @@ namespace AuroraCDPlayer.Services;
 public static class MusicBrainzService
 {
     // MusicBrainz answers 403 without a User-Agent that identifies the application.
-    private const string UserAgent = "AuroraCDPlayer/1.0 ( https://github.com/dhucul/AuroraCDPlayer )";
+    private const string UserAgent = "AuroraCDPlayer/1.0.4 ( https://github.com/dhucul/AuroraCDPlayer )";
 
     /// <summary>Bounded so a black-holed connection cannot leave the lookup hanging.</summary>
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(8);
 
     private static readonly HttpClient Http = CreateClient();
+    private static readonly SemaphoreSlim RequestGate = new(1, 1);
+    private static DateTimeOffset _nextRequestUtc;
 
     private static HttpClient CreateClient()
     {
         var client = new HttpClient { Timeout = RequestTimeout };
         client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
         return client;
+    }
+
+    private static async Task<HttpResponseMessage> GetRateLimitedAsync(string url)
+    {
+        await RequestGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var delay = _nextRequestUtc - DateTimeOffset.UtcNow;
+            if (delay > TimeSpan.Zero)
+                await Task.Delay(delay).ConfigureAwait(false);
+
+            return await Http.GetAsync(url).ConfigureAwait(false);
+        }
+        finally
+        {
+            _nextRequestUtc = DateTimeOffset.UtcNow.AddSeconds(1);
+            RequestGate.Release();
+        }
     }
 
     /// <summary>
@@ -73,7 +93,7 @@ public static class MusicBrainzService
             // only proves an adapter is up, so the timeout is what bounds the real wait.
             if (!NetworkInterface.GetIsNetworkAvailable()) return null;
 
-            using var response = await Http.GetAsync(url).ConfigureAwait(false);
+            using var response = await GetRateLimitedAsync(url).ConfigureAwait(false);
             // 404 is the normal answer for a disc nobody has submitted.
             if (!response.IsSuccessStatusCode) return null;
 
@@ -120,7 +140,7 @@ public static class MusicBrainzService
         {
             if (!NetworkInterface.GetIsNetworkAvailable()) return null;
 
-            using var response = await Http.GetAsync(url).ConfigureAwait(false);
+            using var response = await GetRateLimitedAsync(url).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode) return null;
 
             var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);

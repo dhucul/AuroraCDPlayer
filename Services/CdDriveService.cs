@@ -410,7 +410,7 @@ public sealed class CdDriveService : IDisposable
         var lastTrack = descriptor[3];
         if (firstTrack <= 0 || lastTrack < firstTrack) return null;
 
-        var offsets = new List<int>();
+        var offsetsByTrack = new Dictionary<int, int>();
         var leadOut = -1;
         for (var offset = 4; offset + TocTrackDescriptorSize <= descriptor.Length; offset += TocTrackDescriptorSize)
         {
@@ -420,10 +420,22 @@ public sealed class CdDriveService : IDisposable
                 (descriptor[offset + 4] << 24) | (descriptor[offset + 5] << 16) |
                 (descriptor[offset + 6] << 8) | descriptor[offset + 7]);
             if (trackNumber == LeadOutTrackNumber) leadOut = address;
-            else if (trackNumber >= firstTrack && trackNumber <= lastTrack) offsets.Add(address);
+            else if (trackNumber >= firstTrack && trackNumber <= lastTrack)
+                offsetsByTrack[trackNumber] = address;
         }
 
-        if (leadOut < 0 || offsets.Count == 0) return null;
+        var expectedTracks = lastTrack - firstTrack + 1;
+        if (leadOut < 0 || offsetsByTrack.Count != expectedTracks) return null;
+
+        var offsets = Enumerable.Range(firstTrack, expectedTracks)
+            .Select(track => offsetsByTrack[track])
+            .ToArray();
+
+        if (offsets.Any(trackOffset => trackOffset < 0)) return null;
+        for (var index = 1; index < offsets.Length; index++)
+            if (offsets[index] <= offsets[index - 1]) return null;
+        if (leadOut <= offsets[^1]) return null;
+
         return new CdToc(firstTrack, lastTrack, leadOut, offsets);
     }
 
