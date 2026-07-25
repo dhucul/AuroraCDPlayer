@@ -6,7 +6,7 @@
 ; Produces dist\AuroraCDPlayerSetup.exe from the self-contained publish in dist\publish.
 
 #define MyAppName "Aurora CD Player"
-#define MyAppVersion "1.0.4"
+#define MyAppVersion "1.0.5"
 #define MyAppPublisher "David Hucul"
 #define MyAppExeName "AuroraCDPlayer.exe"
 
@@ -37,7 +37,7 @@ OutputBaseFilename=AuroraCDPlayerSetup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-VersionInfoVersion=1.0.4.0
+VersionInfoVersion=1.0.5.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Setup
 
@@ -46,10 +46,6 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-
-[InstallDelete]
-; Wipe the install folder before copying so an older install is fully replaced.
-Type: filesandordirs; Name: "{app}\*"
 
 [Files]
 ; The entire self-contained app (exe + .NET runtime), so no runtime prerequisite.

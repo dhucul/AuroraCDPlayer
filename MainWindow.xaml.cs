@@ -964,6 +964,30 @@ public partial class MainWindow : Window
 
     private void ProgressSlider_PreviewMouseUp(object sender, MouseButtonEventArgs e)
     {
+        CommitProgressSeek();
+    }
+
+    private void ProgressSlider_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (IsProgressSeekKey(e.Key)) _isSeeking = true;
+    }
+
+    private void ProgressSlider_PreviewKeyUp(object sender, KeyEventArgs e)
+    {
+        if (IsProgressSeekKey(e.Key)) CommitProgressSeek();
+    }
+
+    private void ProgressSlider_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (_isSeeking) CommitProgressSeek();
+    }
+
+    private static bool IsProgressSeekKey(Key key) =>
+        key is Key.Left or Key.Right or Key.Up or Key.Down or
+            Key.PageUp or Key.PageDown or Key.Home or Key.End;
+
+    private void CommitProgressSeek()
+    {
         _isSeeking = false;
         if (_currentIndex < 0 || PlaybackInteractionBlocked) return;
         var position = TimeSpan.FromSeconds(ProgressSlider.Value);
@@ -986,7 +1010,7 @@ public partial class MainWindow : Window
             _audioPlayer.SetVolume(e.NewValue);
     }
 
-    private void Eject_Click(object sender, RoutedEventArgs e)
+    private async void Eject_Click(object sender, RoutedEventArgs e)
     {
         if (!_isCdLoaded)
         {
@@ -994,10 +1018,13 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (!TryBeginLibraryOperation(out var operation)) return;
+
         try
         {
             StopPlayback();
-            _cdPlayer.Eject();
+            await _cdPlayer.EjectAsync();
+            if (_isClosing) return;
             _cdPlayer.Close();
             _isCdLoaded = false;
             _loadedCdRoot = null;
@@ -1015,7 +1042,11 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            ShowMessage("Could not eject the disc", ex.Message);
+            if (!_isClosing) ShowMessage("Could not eject the disc", ex.Message);
+        }
+        finally
+        {
+            EndLibraryOperation(operation);
         }
     }
 
@@ -1462,7 +1493,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private static string FormatTime(TimeSpan time) => time.TotalHours >= 1 ? time.ToString(@"h\:mm\:ss") : time.ToString(@"m\:ss");
+    private static string FormatTime(TimeSpan time) => TrackInfo.FormatDuration(time);
 
     private void ShowMessage(string title, string message) =>
         MessageBox.Show(this, message, title, MessageBoxButton.OK, MessageBoxImage.Information);

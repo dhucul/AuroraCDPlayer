@@ -51,10 +51,16 @@ public sealed class TrackInfo : INotifyPropertyChanged
     public string? FilePath { get; init; }
 
     public string NumberText => Number.ToString("00");
-    public string DurationText => Duration.TotalHours >= 1
-        ? Duration.ToString(@"h\:mm\:ss")
-        : Duration.ToString(@"m\:ss");
+    public string DurationText => FormatDuration(Duration);
     public string Subtitle => Source == TrackSource.CompactDisc ? Artist : Path.GetExtension(FilePath)?.TrimStart('.').ToUpperInvariant() ?? Artist;
+
+    internal static string FormatDuration(TimeSpan value)
+    {
+        value = value < TimeSpan.Zero ? TimeSpan.Zero : value;
+        return value.TotalHours >= 1
+            ? $"{(long)value.TotalHours}:{value.Minutes:00}:{value.Seconds:00}"
+            : $"{value.Minutes}:{value.Seconds:00}";
+    }
 
     public bool IsPlaying
     {

@@ -14,7 +14,7 @@ namespace AuroraCDPlayer.Services;
 public static class MusicBrainzService
 {
     // MusicBrainz answers 403 without a User-Agent that identifies the application.
-    private const string UserAgent = "AuroraCDPlayer/1.0.4 ( https://github.com/dhucul/AuroraCDPlayer )";
+    private const string UserAgent = "AuroraCDPlayer/1.0.5 ( https://github.com/dhucul/AuroraCDPlayer )";
 
     /// <summary>Bounded so a black-holed connection cannot leave the lookup hanging.</summary>
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(8);
@@ -159,7 +159,7 @@ public static class MusicBrainzService
         }
     }
 
-    private static AlbumMetadata? Parse(string body, string discId, int expectedTrackCount)
+    internal static AlbumMetadata? Parse(string body, string discId, int expectedTrackCount)
     {
         using var json = JsonDocument.Parse(body);
         if (!json.RootElement.TryGetProperty("releases", out var releases) ||
@@ -201,7 +201,7 @@ public static class MusicBrainzService
 
             // A fuzzy TOC match returns releases whose disc list never carries this disc id,
             // so pick the medium whose track count matches the disc in the drive instead.
-            if (tracks.Count == 0)
+            if (tracks.Count == 0 && discId.Length == 0)
             {
                 foreach (var medium in media.EnumerateArray())
                 {

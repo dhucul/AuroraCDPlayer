@@ -96,9 +96,11 @@ public sealed class AudioPlayerService : IDisposable
             _stopRequested)
             return;
 
-        if (e.Exception is { } error)
+        var error = e.Exception;
+        Stop();
+
+        if (error is not null)
         {
-            Stop();
             PlaybackFailed?.Invoke(error);
             return;
         }

@@ -255,14 +255,9 @@ public sealed class CdDriveService : IDisposable
         if (_opened) mciSendString($"stop {_alias}", null, 0, IntPtr.Zero);
     });
 
-    public void Eject() => InvokeMci(() =>
+    public Task EjectAsync() => InvokeMciAsync(() =>
     {
-        if (_opened) Send($"set {_alias} door open");
-    });
-
-    public void CloseTray() => InvokeMci(() =>
-    {
-        if (_opened) Send($"set {_alias} door closed");
+        if (_opened) Send($"set {_alias} door open wait");
     });
 
     /// <summary>Moves the resume point of a paused disc without restarting playback.</summary>
@@ -494,10 +489,9 @@ public sealed class CdDriveService : IDisposable
             var track = trackAndExtension & 0x7F;
             var sequence = descriptor[offset + 2];
             var flags = descriptor[offset + 3];
-            var characterPosition = flags & 0x0F;
             var blockNumber = (flags >> 4) & 0x07;
             var unicode = (flags & 0x80) != 0;
-            packs.Add(new CdTextPack(type, track, sequence, characterPosition, blockNumber,
+            packs.Add(new CdTextPack(type, track, sequence, blockNumber,
                 unicode, descriptor.AsSpan(offset + 4, 12).ToArray()));
         }
 
@@ -727,7 +721,6 @@ public sealed class CdDriveService : IDisposable
         byte Type,
         int TrackNumber,
         byte SequenceNumber,
-        int CharacterPosition,
         int BlockNumber,
         bool Unicode,
         byte[] Payload);
@@ -785,11 +778,43 @@ public sealed record CdDiscInfo(
 /// Raw table of contents, in the frame offsets an online lookup is keyed on. MCI reports
 /// track lengths but discards the geometry, so this comes from the drive directly.
 /// </summary>
-public sealed record CdToc(
-    int FirstTrack,
-    int LastTrack,
-    int LeadOutOffset,
-    IReadOnlyList<int> TrackOffsets);
+public sealed record CdToc
+{
+    public CdToc(
+        int firstTrack,
+        int lastTrack,
+        int leadOutOffset,
+        IReadOnlyList<int> trackOffsets)
+    {
+        ArgumentNullException.ThrowIfNull(trackOffsets);
+
+        var expectedTrackCount = (long)lastTrack - firstTrack + 1;
+        if (firstTrack < 1 || lastTrack > 99 || expectedTrackCount <= 0 ||
+            expectedTrackCount != trackOffsets.Count)
+            throw new ArgumentException("The track range must match one to 99 track offsets.", nameof(trackOffsets));
+
+        var offsets = trackOffsets.ToArray();
+        if (offsets.Any(offset => offset < 0))
+            throw new ArgumentException("Track offsets cannot be negative.", nameof(trackOffsets));
+
+        for (var index = 1; index < offsets.Length; index++)
+            if (offsets[index] <= offsets[index - 1])
+                throw new ArgumentException("Track offsets must be strictly increasing.", nameof(trackOffsets));
+
+        if (leadOutOffset <= offsets[^1])
+            throw new ArgumentException("The lead-out must follow the final track.", nameof(leadOutOffset));
+
+        FirstTrack = firstTrack;
+        LastTrack = lastTrack;
+        LeadOutOffset = leadOutOffset;
+        TrackOffsets = Array.AsReadOnly(offsets);
+    }
+
+    public int FirstTrack { get; }
+    public int LastTrack { get; }
+    public int LeadOutOffset { get; }
+    public IReadOnlyList<int> TrackOffsets { get; }
+}
 
 public sealed record CdPlaybackStatus(
     int Track,

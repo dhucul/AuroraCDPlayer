@@ -19,7 +19,7 @@ public static class ProcessAudioSessionService
 
             for (var index = 0; index < sessions.Count; index++)
             {
-                var session = sessions[index];
+                using var session = sessions[index];
                 try
                 {
                     if (session.GetProcessID != processId) continue;
@@ -38,39 +38,5 @@ public static class ProcessAudioSessionService
         }
 
         return changed;
-    }
-
-    public static bool TryGetCurrentProcessVolume(out float volume)
-    {
-        volume = 0;
-
-        try
-        {
-            using var enumerator = new MMDeviceEnumerator();
-            using var device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-            var sessions = device.AudioSessionManager.Sessions;
-            var processId = (uint)Environment.ProcessId;
-
-            for (var index = 0; index < sessions.Count; index++)
-            {
-                var session = sessions[index];
-                try
-                {
-                    if (session.GetProcessID != processId) continue;
-                    volume = session.SimpleAudioVolume.Volume;
-                    return true;
-                }
-                catch
-                {
-                    // Keep looking in case another session for this process is live.
-                }
-            }
-        }
-        catch
-        {
-            // No usable render endpoint/session is available.
-        }
-
-        return false;
     }
 }

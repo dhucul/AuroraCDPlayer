@@ -19,9 +19,10 @@ public sealed class SystemAudioMeter : IDisposable
     private WasapiLoopbackCapture? _capture;
     private float _level;
     private long _lastDataTicks;
+    private int _isRunning;
 
     /// <summary>True while loopback is capturing; false if it never started or has stopped.</summary>
-    public bool IsRunning { get; private set; }
+    public bool IsRunning => Volatile.Read(ref _isRunning) != 0;
 
     /// <summary>
     /// Most recent RMS level (0..1) of the system output, or 0 when not running. Loopback can
@@ -59,7 +60,7 @@ public sealed class SystemAudioMeter : IDisposable
             _capture.DataAvailable += OnDataAvailable;
             _capture.RecordingStopped += OnRecordingStopped;
             _capture.StartRecording();
-            IsRunning = true;
+            Volatile.Write(ref _isRunning, 1);
             // Grace period: don't count the fresh capture as idle until it has had a chance to
             // deliver, so the re-acquire loop doesn't immediately restart it again.
             Interlocked.Exchange(ref _lastDataTicks, Environment.TickCount64);
@@ -73,7 +74,7 @@ public sealed class SystemAudioMeter : IDisposable
 
     public void Stop()
     {
-        IsRunning = false;
+        Volatile.Write(ref _isRunning, 0);
         Volatile.Write(ref _level, 0f);
         // Atomic grab-and-null so this and a concurrent OnRecordingStopped can't both dispose
         // the same capture — the loser gets null and returns.
@@ -136,7 +137,7 @@ public sealed class SystemAudioMeter : IDisposable
         // down so a later Start()/Restart() re-acquires cleanly; the atomic exchange stops a
         // concurrent Stop() and this handler both disposing it. Dispose off the capture thread
         // to avoid re-entering it. Re-acquisition is driven by the Timer_Tick loop.
-        IsRunning = false;
+        Volatile.Write(ref _isRunning, 0);
         Volatile.Write(ref _level, 0f);
         stopped.DataAvailable -= OnDataAvailable;
         stopped.RecordingStopped -= OnRecordingStopped;

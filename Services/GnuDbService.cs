@@ -14,12 +14,12 @@ public static class GnuDbService
     private const string BaseUrl = "https://gnudb.gnudb.org/~cddb/cddb.cgi";
 
     // The CDDB "hello" the server insists on: user, host, application, version.
-    private const string Hello = "aurora+localhost+AuroraCDPlayer+1.0.4";
+    private const string Hello = "aurora+localhost+AuroraCDPlayer+1.0.5";
 
     // proto=6 asks for UTF-8 responses; lower levels answer in Latin-1.
     private const string Protocol = "6";
 
-    private const string UserAgent = "AuroraCDPlayer/1.0.4 ( https://github.com/dhucul/AuroraCDPlayer )";
+    private const string UserAgent = "AuroraCDPlayer/1.0.5 ( https://github.com/dhucul/AuroraCDPlayer )";
 
     /// <summary>The 2-second pre-gap CDDB frame offsets are measured from, as for MusicBrainz.</summary>
     private const int LbaToFrameOffset = 150;
@@ -42,6 +42,10 @@ public static class GnuDbService
     /// </summary>
     public static string ComputeDiscId(CdToc toc)
     {
+        ArgumentNullException.ThrowIfNull(toc);
+        if (toc.TrackOffsets.Count == 0)
+            throw new ArgumentException("A CD TOC must contain at least one track offset.", nameof(toc));
+
         var checksum = 0;
         foreach (var lba in toc.TrackOffsets)
         {

@@ -343,7 +343,11 @@
                         <Grid Grid.Row="1">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="42"/><ColumnDefinition Width="*"/><ColumnDefinition Width="42"/></Grid.ColumnDefinitions>
                             <TextBlock x:Name="ElapsedText" Text="0:00" Foreground="#716A7E" FontSize="10" VerticalAlignment="Center"/>
-                            <Slider x:Name="ProgressSlider" Grid.Column="1" Minimum="0" Maximum="1" Value="0" IsMoveToPointEnabled="True" PreviewMouseDown="ProgressSlider_PreviewMouseDown" PreviewMouseUp="ProgressSlider_PreviewMouseUp" LostMouseCapture="ProgressSlider_LostMouseCapture"/>
+                            <Slider x:Name="ProgressSlider" Grid.Column="1" Minimum="0" Maximum="1" Value="0" IsMoveToPointEnabled="True"
+                                    PreviewMouseDown="ProgressSlider_PreviewMouseDown" PreviewMouseUp="ProgressSlider_PreviewMouseUp"
+                                    PreviewKeyDown="ProgressSlider_PreviewKeyDown" PreviewKeyUp="ProgressSlider_PreviewKeyUp"
+                                    LostKeyboardFocus="ProgressSlider_LostKeyboardFocus"
+                                    LostMouseCapture="ProgressSlider_LostMouseCapture"/>
                             <TextBlock x:Name="DurationText" Grid.Column="2" Text="0:00" Foreground="#716A7E" FontSize="10" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                         </Grid>
                     </Grid>
