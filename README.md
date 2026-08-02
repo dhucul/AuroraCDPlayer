@@ -1,12 +1,13 @@
 # Aurora CD Player
 
-Aurora is a modern Windows desktop audio player built with WPF and .NET 8.
+Aurora is a modern Windows desktop audio player built with WPF and .NET 8. The
+current release is version 1.0.5.
 
 ## Features
 
 - Plays physical audio CDs through the Windows CD audio device
 - Reads disc title, artist, track titles, and track artists from CD-Text when the drive and disc expose it
-- Looks up disc and track titles on MusicBrainz when a disc carries no CD-Text, without ever holding up playback
+- Looks up missing disc and track titles through MusicBrainz and GnuDB without ever holding up playback
 - Lets you choose between multiple installed optical drives
 - Detects audio CDs at startup and automatically loads newly inserted discs
 - Detects disc removal and returns the player to its ready state
@@ -17,7 +18,8 @@ Aurora is a modern Windows desktop audio player built with WPF and .NET 8.
 - Plays WAV, MP3, and FLAC files
 - Shows a selectable, double-clickable song list with duration and source
 - Plays only the tracks you select, in list order, without disturbing ordinary album playback
-- Play/pause, previous/next, seeking, working local-file and CD-session volume, and CD tray eject controls
+- Play/pause, previous/next, mouse and keyboard seeking, working local-file and CD-session volume, and CD tray eject controls
+- Reports local-file playback failures without accidentally advancing the queue
 - Borderless resizable interface with custom window controls
 
 ## Playing a selection
@@ -36,39 +38,53 @@ song, and turning it off lets playback continue normally from wherever it is.
 
 ## Naming a disc
 
-An audio CD carries no filenames, so Aurora names it from two sources, in order.
+An audio CD carries no filenames, so Aurora names it from two kinds of sources, in order.
 
 **CD-Text**, when the disc has it: read straight from the lead-in, offline and instant.
 Most commercially pressed discs do not carry it.
 
-**MusicBrainz**, when the disc does not. Aurora computes the disc's ID from its own
-table of contents and asks musicbrainz.org for the release. This happens in the
-background *after* the disc has loaded and is already playable — the track list appears
-immediately as numbered tracks, and titles replace them a moment later if the disc is
-known. Nothing waits on the network: with no connection the request fails in well under
-a second, and a connection that accepts but never answers is cut off after eight
-seconds. Either way the disc plays and the numbered tracks stand. Discs nobody has
-submitted to MusicBrainz simply stay numbered.
+**Online databases**, when the disc does not. Aurora reads the disc's table of contents
+and tries an exact MusicBrainz disc-ID match, a conservative MusicBrainz table-of-contents
+match, and finally the freedb-compatible GnuDB service. Ambiguous matches are rejected
+instead of attaching metadata from the wrong album.
 
-The lookup only runs for discs without CD-Text, and sends nothing but the disc's ID.
+This happens in the background *after* the disc has loaded and is already playable—the
+track list appears immediately as numbered tracks, and titles replace them a moment
+later if the disc is known. Playback never waits for metadata, and each network request
+has an eight-second timeout. If every lookup fails, the numbered tracks remain.
+
+Online lookup runs only for discs without CD-Text. It sends the disc geometry needed to
+identify the album; it does not send audio or personal information.
 
 ## Run from source
 
 Install the .NET 8 SDK or newer, then run:
 
 ```powershell
-dotnet restore
-dotnet run -c Release
+dotnet restore AuroraCDPlayer.slnx
+dotnet run --project AuroraCDPlayer.csproj -c Release
 ```
 
 ## Build
 
 ```powershell
-dotnet build -c Release
-dotnet publish -c Release -r win-x64 --self-contained false
+dotnet build AuroraCDPlayer.slnx -c Release
+dotnet test AuroraCDPlayer.slnx -c Release
+dotnet publish AuroraCDPlayer.csproj -c Release -r win-x64 --self-contained false
 ```
 
 The published application is written to `bin/Release/net8.0-windows/win-x64/publish/`.
+
+To create the self-contained installer, install Inno Setup 6 and run:
+
+```powershell
+dotnet publish AuroraCDPlayer.csproj -c Release -r win-x64 --self-contained true -o dist\publish
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\AuroraCDPlayer.iss
+```
+
+The installer is written to `dist/AuroraCDPlayerSetup.exe`. It installs Aurora for all
+users, so Windows requests administrator approval during setup; the player itself runs
+without elevation.
 
 ## Notes
 
