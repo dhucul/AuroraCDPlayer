@@ -1,7 +1,7 @@
 # Aurora CD Player
 
 Aurora is a modern Windows desktop audio player built with WPF and .NET 8. The
-current release is version 1.0.5.
+current release is version 1.0.6.
 
 ## Features
 

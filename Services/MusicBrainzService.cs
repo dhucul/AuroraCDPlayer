@@ -14,7 +14,7 @@ namespace AuroraCDPlayer.Services;
 public static class MusicBrainzService
 {
     // MusicBrainz answers 403 without a User-Agent that identifies the application.
-    private const string UserAgent = "AuroraCDPlayer/1.0.5 ( https://github.com/dhucul/AuroraCDPlayer )";
+    private const string UserAgent = "AuroraCDPlayer/1.0.6 ( https://github.com/dhucul/AuroraCDPlayer )";
 
     /// <summary>Bounded so a black-holed connection cannot leave the lookup hanging.</summary>
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(8);
