@@ -16,6 +16,9 @@ public sealed class CdDriveService : IDisposable
     private const uint OpenExisting = 3;
     private const uint IoctlCdromReadTocEx = 0x00024054;
     private const int CdTextPackSize = 18;
+
+    /// <summary>Red Book's ceiling, and the bound on the CD-Text track counter.</summary>
+    private const int MaxCdTextTrack = 99;
     private const byte CdromReadTocExFormatToc = 0x00;
     private const byte CdromReadTocExFormatCdText = 0x05;
 
@@ -543,7 +546,11 @@ public sealed class CdDriveService : IDisposable
             {
                 if (character == '\0')
                 {
-                    track++;
+                    // Bounded. A padded or corrupt lead-in would otherwise walk this counter
+                    // without limit, allocating a builder per bogus key and letting the
+                    // "same as previous" chain copy from indices that mean nothing. The next
+                    // pack re-seeds `track` from its own header, so stopping here is safe.
+                    if (++track > MaxCdTextTrack) break;
                     continue;
                 }
 
@@ -596,22 +603,48 @@ public sealed class CdDriveService : IDisposable
             {
                 try
                 {
-                    item.Completion.SetResult(item.Action());
+                    // Try* rather than Set*: a double-completion must not fault the pump
+                    // thread itself and strand every item still queued behind this one.
+                    item.Completion.TrySetResult(item.Action());
                 }
                 catch (Exception ex)
                 {
-                    item.Completion.SetException(ex);
+                    item.Completion.TrySetException(ex);
                 }
             }
         }
         catch (ObjectDisposedException)
         {
             // Dispose gave up waiting on a wedged drive command and tore the queue
-            // down underneath this thread. Nothing is left to drain.
+            // down underneath this thread.
         }
         catch (InvalidOperationException)
         {
             // Same race, reported by the collection instead of the handle.
+        }
+        finally
+        {
+            FaultAbandonedWork();
+        }
+    }
+
+    /// <summary>
+    /// Completes anything still queued when the pump stops. Without this, an abandoned work
+    /// item is a promise nobody will ever keep: InvokeMci blocks the UI thread on
+    /// GetResult() and InvokeMciAsync awaits, so each one hangs its caller for the life of
+    /// the process instead of failing it.
+    /// </summary>
+    private void FaultAbandonedWork()
+    {
+        try
+        {
+            while (_mciQueue.TryTake(out var orphan))
+                orphan.Completion.TrySetException(
+                    new ObjectDisposedException(nameof(CdDriveService)));
+        }
+        catch (ObjectDisposedException)
+        {
+            // The queue is already gone, so there is nothing left to hand back.
         }
     }
 
@@ -705,7 +738,25 @@ public sealed class CdDriveService : IDisposable
 
         // Only reclaim the queue once the consumer is provably gone — disposing it out
         // from under a live GetConsumingEnumerable is what makes that thread throw.
-        if (_mciThread.Join(ShutdownTimeout)) _mciQueue.Dispose();
+        if (_mciThread.Join(ShutdownTimeout))
+        {
+            _mciQueue.Dispose();
+            return;
+        }
+
+        // The pump is still wedged on a drive command. Hand the wait off rather than
+        // abandoning the queue outright: a new CdDriveService is built for every disc
+        // load and every failed auto-load retry, so leaking one queue - and the MCI
+        // alias the thread still holds open - per attempt accumulates for the life of
+        // the process. The pump is a background thread, so this never keeps the app up.
+        var pendingThread = _mciThread;
+        var pendingQueue = _mciQueue;
+        _ = Task.Run(() =>
+        {
+            pendingThread.Join();
+            try { pendingQueue.Dispose(); }
+            catch { /* best-effort teardown */ }
+        });
     }
 
     private sealed class CdTextData

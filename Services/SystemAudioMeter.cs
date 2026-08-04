@@ -137,8 +137,17 @@ public sealed class SystemAudioMeter : IDisposable
         // down so a later Start()/Restart() re-acquires cleanly; the atomic exchange stops a
         // concurrent Stop() and this handler both disposing it. Dispose off the capture thread
         // to avoid re-entering it. Re-acquisition is driven by the Timer_Tick loop.
-        Volatile.Write(ref _isRunning, 0);
-        Volatile.Write(ref _level, 0f);
+        //
+        // The flag is only cleared if the slot is still empty. The exchange above and this
+        // write are not one transaction, so a Start() that lands between them installs a
+        // live capture and sets _isRunning = 1 - clearing it unconditionally would then
+        // report "stopped" over a working capture, and the next tick would tear that
+        // perfectly good capture down and re-acquire, churning the audio device.
+        if (Volatile.Read(ref _capture) is null)
+        {
+            Volatile.Write(ref _isRunning, 0);
+            Volatile.Write(ref _level, 0f);
+        }
         stopped.DataAvailable -= OnDataAvailable;
         stopped.RecordingStopped -= OnRecordingStopped;
         Task.Run(() => { try { stopped.Dispose(); } catch { /* best-effort */ } });

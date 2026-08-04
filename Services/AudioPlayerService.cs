@@ -14,8 +14,8 @@ public sealed class AudioPlayerService : IDisposable
 
     public bool IsPlaying => _output?.PlaybackState == PlaybackState.Playing;
     public bool IsPaused => _output?.PlaybackState == PlaybackState.Paused;
-    public TimeSpan Position => _reader?.CurrentTime ?? TimeSpan.Zero;
-    public TimeSpan Duration => _reader?.TotalTime ?? TimeSpan.Zero;
+    public TimeSpan Position => Read(static reader => reader.CurrentTime);
+    public TimeSpan Duration => Read(static reader => reader.TotalTime);
     public float Volume { get; private set; } = 0.8f;
 
     public TimeSpan GetDuration(string filePath)
@@ -70,16 +70,39 @@ public sealed class AudioPlayerService : IDisposable
 
     public void Seek(TimeSpan position)
     {
-        if (_reader is null) return;
-        _reader.CurrentTime = position < TimeSpan.Zero
-            ? TimeSpan.Zero
-            : position > _reader.TotalTime ? _reader.TotalTime : position;
+        // Same single-read-then-guard shape as Read(): playback can stop underneath a seek.
+        var reader = _reader;
+        if (reader is null) return;
+        try
+        {
+            reader.CurrentTime = position < TimeSpan.Zero
+                ? TimeSpan.Zero
+                : position > reader.TotalTime ? reader.TotalTime : position;
+        }
+        catch (ObjectDisposedException)
+        {
+            // The stream was torn down while we were seeking; nothing to seek.
+        }
     }
 
     public void SetVolume(double volume)
     {
         Volume = (float)Math.Clamp(volume, 0, 1);
         if (_output is not null) _output.Volume = Volume;
+    }
+
+    /// <summary>
+    /// Reads a property of the live reader. Stop() clears the field and only then disposes
+    /// the stream, so a caller that grabbed the reference in between would otherwise
+    /// dereference a disposed WaveStream. Both the single field read and the catch are
+    /// load-bearing: the UI polls this on every timer tick.
+    /// </summary>
+    private TimeSpan Read(Func<WaveStream, TimeSpan> get)
+    {
+        var reader = _reader;
+        if (reader is null) return TimeSpan.Zero;
+        try { return get(reader); }
+        catch (ObjectDisposedException) { return TimeSpan.Zero; }
     }
 
     private static WaveStream CreateReader(string filePath)

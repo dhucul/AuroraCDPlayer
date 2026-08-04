@@ -84,11 +84,15 @@ public static class MusicBrainzService
     /// </summary>
     public static async Task<AlbumMetadata?> LookupAsync(CdToc toc)
     {
-        var discId = ComputeDiscId(toc);
-        var url = $"https://musicbrainz.org/ws/2/discid/{discId}?fmt=json&inc=artist-credits+recordings";
-
         try
         {
+            // Inside the try, not before it: the disc id is computed from caller-supplied
+            // geometry, and this runs unawaited behind an already-playing disc. Anything
+            // thrown out of here is never observed by anyone, so the null-on-anything
+            // contract this class documents has to cover the whole method body.
+            var discId = ComputeDiscId(toc);
+            var url = $"https://musicbrainz.org/ws/2/discid/{discId}?fmt=json&inc=artist-credits+recordings";
+
             // A cheap gate so an obviously disconnected machine never waits on DNS. It
             // only proves an adapter is up, so the timeout is what bounds the real wait.
             if (!NetworkInterface.GetIsNetworkAvailable()) return null;
@@ -106,7 +110,9 @@ public static class MusicBrainzService
                                       or JsonException             // a portal's login page
                                       or InvalidOperationException // JSON of an unexpected shape
                                       or FormatException           // a number that is not one
-                                      or KeyNotFoundException)
+                                      or KeyNotFoundException
+                                      or ArgumentException         // a TOC that is not one
+                                      or NullReferenceException)
         {
             // Caller-visible failure is always just "no titles". The list is wide because
             // this runs unawaited: anything not caught here is never observed by anyone,
@@ -126,18 +132,20 @@ public static class MusicBrainzService
     {
         const int lbaToFrameOffset = 150;   // the same 2-second pre-gap ComputeDiscId measures from
 
-        // toc = firstTrack lastTrack leadout track1 track2 ... (all in sectors), joined with the
-        // '+' MusicBrainz reads as a separator - the offsets are the disc-id ones without the hash.
-        var sectors = new StringBuilder();
-        sectors.Append(toc.FirstTrack).Append('+').Append(toc.LastTrack);
-        sectors.Append('+').Append(toc.LeadOutOffset + lbaToFrameOffset);
-        foreach (var offset in toc.TrackOffsets)
-            sectors.Append('+').Append(offset + lbaToFrameOffset);
-
-        var url = $"https://musicbrainz.org/ws/2/discid/-?toc={sectors}&fmt=json&inc=artist-credits+recordings";
-
         try
         {
+            // Built inside the try for the same reason as LookupAsync: this runs unawaited,
+            // so a throw here would be an unobserved exception rather than a "no titles".
+            // toc = firstTrack lastTrack leadout track1 track2 ... (all in sectors), joined with
+            // the '+' MusicBrainz reads as a separator - the disc-id offsets without the hash.
+            var sectors = new StringBuilder();
+            sectors.Append(toc.FirstTrack).Append('+').Append(toc.LastTrack);
+            sectors.Append('+').Append(toc.LeadOutOffset + lbaToFrameOffset);
+            foreach (var offset in toc.TrackOffsets)
+                sectors.Append('+').Append(offset + lbaToFrameOffset);
+
+            var url = $"https://musicbrainz.org/ws/2/discid/-?toc={sectors}&fmt=json&inc=artist-credits+recordings";
+
             if (!NetworkInterface.GetIsNetworkAvailable()) return null;
 
             using var response = await GetRateLimitedAsync(url).ConfigureAwait(false);
@@ -153,7 +161,9 @@ public static class MusicBrainzService
                                       or JsonException
                                       or InvalidOperationException
                                       or FormatException
-                                      or KeyNotFoundException)
+                                      or KeyNotFoundException
+                                      or ArgumentException
+                                      or NullReferenceException)
         {
             return null;
         }

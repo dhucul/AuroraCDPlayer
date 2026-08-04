@@ -115,13 +115,32 @@ public partial class MainWindow : Window
         // the Play selected button have to be put back in step with whatever is there now.
         _tracks.CollectionChanged += (_, _) => RefreshCheckedState();
 
-        _audioPlayer.PlaybackEnded += (_, _) => Dispatcher.Invoke(HandleLocalPlaybackEnded);
-        _audioPlayer.PlaybackFailed += error =>
-            Dispatcher.Invoke(() => HandleLocalPlaybackFailed(error));
+        _audioPlayer.PlaybackEnded += (_, _) => PostToUi(HandleLocalPlaybackEnded);
+        _audioPlayer.PlaybackFailed += error => PostToUi(() => HandleLocalPlaybackFailed(error));
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(PlaybackPollMs) };
         _timer.Tick += Timer_Tick;
         _cdMonitorTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _cdMonitorTimer.Tick += CdMonitorTimer_Tick;
+    }
+
+    /// <summary>
+    /// Hands work back to the UI thread from a NAudio callback, without waiting. A blocking
+    /// Invoke would park the audio thread while the UI thread sits inside
+    /// AudioPlayerService.Stop() waiting on that same audio thread - both then hang. It is
+    /// also a no-op once the Dispatcher is going away: an Invoke after shutdown throws on a
+    /// non-UI thread, where there is nothing left to catch it and the process dies.
+    /// </summary>
+    private void PostToUi(Action action)
+    {
+        if (_isClosing || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        try
+        {
+            Dispatcher.BeginInvoke(action);
+        }
+        catch (TaskCanceledException)
+        {
+            // The Dispatcher shut down between the check above and the post.
+        }
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -198,6 +217,16 @@ public partial class MainWindow : Window
             // After the selection, which writes its own footer over anything set before it.
             SetStatus(_tracks.Count > 0 ? "Music added" : "No playable files", failed > 0 ? $"{failed} file(s) could not be opened" : $"{_tracks.Count} track(s) ready");
         }
+        catch (Exception ex)
+        {
+            // async void: anything escaping here is an unhandled exception, not a failed
+            // click. Matches LoadCd_Click and Eject_Click, which already guard themselves.
+            if (!_isClosing)
+            {
+                SetStatus("Could not add music", ex.Message);
+                ShowMessage("Unable to add music", ex.Message);
+            }
+        }
         finally
         {
             EndLibraryOperation(operation);
@@ -251,14 +280,14 @@ public partial class MainWindow : Window
             var disc = await Task.Run(() => candidate.LoadDisc(selectedDrive.Root));
             if (_isClosing)
             {
-                candidate.Dispose();
+                DisposeCdPlayerOffUiThread(candidate);
                 return false;
             }
 
             StopPlayback();
             var previousPlayer = _cdPlayer;
             _cdPlayer = candidate;
-            previousPlayer.Dispose();
+            DisposeCdPlayerOffUiThread(previousPlayer);
 
             // Retires any lookup still in flight for the disc being replaced. It cannot be
             // left to QueueAlbumLookup below, which does not run when the new disc has
@@ -296,11 +325,23 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            candidate.Dispose();
+            DisposeCdPlayerOffUiThread(candidate);
             SetStatus("Could not read disc", ex.Message);
             if (showErrors && !_isClosing) ShowMessage("Unable to load the audio CD", ex.Message);
             return false;
         }
+    }
+
+    /// <summary>
+    /// Retires a CD service without blocking the window. CdDriveService.Dispose waits out a
+    /// close command and then joins its MCI thread - up to two shutdown timeouts - so a drive
+    /// that is spinning up or wedged would otherwise freeze the UI for seconds on every disc
+    /// load, every auto-load retry, and every failed read. The service is already detached
+    /// from playback by the time this is called, so nothing waits on its teardown.
+    /// </summary>
+    private static void DisposeCdPlayerOffUiThread(CdDriveService player)
+    {
+        _ = Task.Run(player.Dispose);
     }
 
     private void PlayPause_Click(object sender, RoutedEventArgs e)
@@ -798,7 +839,11 @@ public partial class MainWindow : Window
         {
             _systemMeter.Start();
         }
-        else if (_speakerActive && _systemMeter.IdleMs > SpeakerMeterRestartMs && nowTicks >= _meterRestartAfterTicks)
+        // _currentIndex is part of the gate because _speakerActive mirrors the play button,
+        // not the transport: any path that leaves it latched on with nothing playing would
+        // otherwise tear down and re-acquire the loopback capture once a second, forever.
+        else if (_speakerActive && _currentIndex >= 0 &&
+                 _systemMeter.IdleMs > SpeakerMeterRestartMs && nowTicks >= _meterRestartAfterTicks)
         {
             _systemMeter.Restart();
             _meterRestartAfterTicks = nowTicks + SpeakerMeterRestartCooldownMs;
@@ -1100,7 +1145,13 @@ public partial class MainWindow : Window
 
         if (PlaybackInteractionBlocked)
         {
-            if (!_isClosing) _pendingLocalAdvance = true;
+            if (!_isClosing)
+            {
+                _pendingLocalAdvance = true;
+                // The file has stopped even though its advance is deferred, so the button -
+                // and with it the bounce - has to stop claiming otherwise.
+                UpdatePlayButton();
+            }
             return;
         }
 
@@ -1268,7 +1319,16 @@ public partial class MainWindow : Window
             foreach (var root in mediaDrives) _knownMediaDrives.Add(root);
 
             if (inserted is null) return;
-            if (!TryBeginLibraryOperation(out var operation)) return;
+            if (!TryBeginLibraryOperation(out var operation))
+            {
+                // _knownMediaDrives was rebuilt from the current media set just above, so
+                // this drive now reads as already-seen and would never be offered again -
+                // a disc inserted while something else is busy would simply never load.
+                // Un-see it rather than recording a failure: nothing was attempted, so
+                // this must not spend one of the three bounded auto-load retries either.
+                _knownMediaDrives.Remove(inserted.Root);
+                return;
+            }
 
             try
             {
@@ -1439,6 +1499,20 @@ public partial class MainWindow : Window
 
     private async Task LookupAlbumAsync(CdToc toc, long generation)
     {
+        // Started with a discard, so nothing above ever observes a fault. Anything escaping
+        // would be an unobserved task exception: invisible, with the disc silently unnamed.
+        try
+        {
+            await ApplyAlbumLookupAsync(toc, generation);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosing) SetStatus("Online lookup failed", ex.Message);
+        }
+    }
+
+    private async Task ApplyAlbumLookupAsync(CdToc toc, long generation)
+    {
         var result = await CdMetadataLookup.LookupAsync(toc);
 
         // The disc may have been swapped, ejected or removed while the request was out.
@@ -1453,6 +1527,9 @@ public partial class MainWindow : Window
             if (track.Source != TrackSource.CompactDisc) continue;
             if (!album.Tracks.TryGetValue(track.Number, out var found)) continue;
             track.Title = found.Title;
+            // The row's album moves with its title, or it keeps the CD-Text value (or none)
+            // while the library header shows the name that was found online.
+            if (album.Album is not null) track.Album = album.Album;
             if (found.Artist is not null) track.Artist = found.Artist;
             else if (album.Artist is not null) track.Artist = album.Artist;
             named++;
@@ -1488,7 +1565,12 @@ public partial class MainWindow : Window
             if (_isClosing || generation != _volumeGeneration || _isCdVolumeMode != expectCdMode) return;
             // Keep applying through the whole creation window. An older WaveOut/MCI
             // session can match first, before the new CD render session exists.
-            ProcessAudioSessionService.SetCurrentProcessVolume(volume);
+            //
+            // Off the UI thread: each pass builds an MMDeviceEnumerator and walks the entire
+            // session graph over COM. There is no ConfigureAwait here, so every iteration
+            // resumes on the Dispatcher - running it inline puts twelve full enumerations on
+            // the UI thread, restarted on every tick of a volume-slider drag.
+            await Task.Run(() => ProcessAudioSessionService.SetCurrentProcessVolume(volume));
             if (attempt < 11) await Task.Delay(125);
         }
     }
@@ -1532,7 +1614,10 @@ public partial class MainWindow : Window
         }
         _systemMeter.Dispose();
         _audioPlayer.Dispose();
-        _cdPlayer.Dispose();
+        // Same reason as every other teardown: waiting here holds the window on screen
+        // while the drive finishes. The MCI pump is a background thread and winmm releases
+        // the alias with the process, so nothing is left behind by not waiting.
+        DisposeCdPlayerOffUiThread(_cdPlayer);
     }
 
     private sealed record AutoLoadRetryState(int Attempts, DateTimeOffset NextAttempt);

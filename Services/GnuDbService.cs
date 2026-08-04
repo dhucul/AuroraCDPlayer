@@ -57,8 +57,14 @@ public static class GnuDbService
         var firstSeconds = (toc.TrackOffsets[0] + LbaToFrameOffset) / FramesPerSecond;
         var totalSeconds = leadoutSeconds - firstSeconds;
 
-        // Unsigned so a checksum >= 128 does not turn the top byte negative and mis-format.
-        var discId = ((uint)(checksum % 255) << 24) | ((uint)totalSeconds << 8) | (uint)toc.TrackOffsets.Count;
+        // Unsigned so a checksum >= 128 does not turn the top byte negative and mis-format,
+        // and every field masked to its own width. The CDDB layout gives the length exactly
+        // 16 bits and the track count 8; an out-of-range value has to be truncated rather
+        // than allowed to bleed into the neighbouring field, which would forge a
+        // plausible-looking id that no other tool agrees with and fail the lookup silently.
+        var discId = ((uint)(checksum % 255) << 24) |
+                     (((uint)totalSeconds & 0xFFFF) << 8) |
+                     ((uint)toc.TrackOffsets.Count & 0xFF);
         return discId.ToString("x8");
     }
 
