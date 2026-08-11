@@ -16,6 +16,7 @@ current release is version 1.0.7.
 - Keeps every MCI command for a CD device on one dedicated owner thread, allowing reliable background detection and foreground playback controls
 - Filters data tracks from mixed-mode CDs
 - Plays WAV, MP3, and FLAC files
+- Follows Windows' default audio output, preserving and automatically resuming local-file playback when Bluetooth or other speakers reconnect
 - Shows a selectable, double-clickable song list with duration and source
 - Plays only the tracks you select, in list order, without disturbing ordinary album playback
 - Play/pause, previous/next, mouse and keyboard seeking, working local-file and CD-session volume, and CD tray eject controls
@@ -89,6 +90,7 @@ without elevation.
 ## Notes
 
 - FLAC playback uses Windows Media Foundation through NAudio. Current Windows 10 and Windows 11 installations include the required FLAC decoder.
+- Audio-output changes are driven by Windows endpoint notifications and debounced because Bluetooth devices commonly raise several state/default-device events while connecting. Local-file recovery retains the exact playback position, retries for a bounded period, and remains ready for a later endpoint notification without polling indefinitely. CD audio stays on Windows' own stream-routing path.
 - CD-Text is read directly with `IOCTL_CDROM_READ_TOC_EX`. Some discs contain no CD-Text, and some USB optical drives do not pass CD-Text data through to Windows; Aurora falls back to numbered tracks in either case.
 - A lead-in read asks for a 4-byte header first and then for exactly the length that header declares. The driver accepts far less than the header's 2-byte length field allows — 0x8002 on a PX-891SAF PLUS — and does not document the limit, so a fixed large buffer is rejected outright with `ERROR_INVALID_PARAMETER`. Because every failure produces an empty result, that rejection is indistinguishable from a disc with nothing on it, which is exactly how it went unnoticed.
 - Aurora distinguishes a disc that carries no CD-Text from a drive that refused to answer, and says so. Only the first is a statement about the disc.

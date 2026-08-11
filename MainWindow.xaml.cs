@@ -48,6 +48,17 @@ public partial class MainWindow : Window
     /// <summary>Minimum gap (ms) between meter re-acquisitions, so it doesn't churn while silent.</summary>
     private const long SpeakerMeterRestartCooldownMs = 1000;
 
+    /// <summary>Bluetooth exposes several endpoint changes while connecting; handle the settled state.</summary>
+    private const int AudioEndpointDebounceMs = 650;
+    /// <summary>Cadence while waiting for Windows to expose a usable default render endpoint.</summary>
+    private const int AudioRecoveryRetryMs = 1000;
+    /// <summary>Time a recreated stream must remain live before recovery is considered complete.</summary>
+    private const int AudioRecoveryStabilityMs = 1000;
+    /// <summary>Bound background polling; endpoint notifications can wake recovery again later.</summary>
+    private const int AudioRecoveryMaxWaitAttempts = 15;
+    /// <summary>Bound stream recreation on an endpoint that claims to be ready.</summary>
+    private const int AudioRecoveryMaxRestartAttempts = 3;
+
     private readonly ObservableCollection<TrackInfo> _tracks = new();
 
     /// <summary>Indices into <see cref="_tracks"/> that playback will visit, in order.</summary>
@@ -62,7 +73,7 @@ public partial class MainWindow : Window
     private bool _isSeeking;
     private bool _isCdLoaded;
     private bool _isLibraryBusy;
-    private bool _pendingLocalAdvance;
+    private AudioPlaybackEnded? _pendingLocalAdvance;
     private bool _isDetectingCd;
     private bool _isClosing;
     private bool _isCdVolumeMode;
@@ -93,11 +104,22 @@ public partial class MainWindow : Window
 
     // Now Playing disc bounce state (see Speaker_OnRendering).
     private readonly SystemAudioMeter _systemMeter = new();
+    private readonly AudioEndpointMonitor _audioEndpointMonitor;
+    private readonly DispatcherTimer _audioEndpointTimer;
     private bool _speakerHooked;
     private bool _speakerActive;
     private double _speakerLevel;
     private double _speakerRef = SpeakerRefFloor;
     private long _meterRestartAfterTicks;
+    private int _audioEndpointProbeGeneration;
+    private bool _audioEndpointProbeInFlight;
+    private bool _audioEndpointProbePending;
+    private int _audioEndpointPendingDelayMs = int.MaxValue;
+    private long _audioEndpointNotificationEpoch;
+    private AudioEndpointSnapshot? _defaultAudioEndpoint;
+    private LocalAudioRecoveryState? _localAudioRecovery;
+    private long? _activeLocalPlaybackSessionId;
+    private bool _cdWaitingForAudioOutput;
 
     private long _operationGeneration;
     private long _volumeGeneration;
@@ -115,12 +137,16 @@ public partial class MainWindow : Window
         // the Play selected button have to be put back in step with whatever is there now.
         _tracks.CollectionChanged += (_, _) => RefreshCheckedState();
 
-        _audioPlayer.PlaybackEnded += (_, _) => PostToUi(HandleLocalPlaybackEnded);
-        _audioPlayer.PlaybackFailed += error => PostToUi(() => HandleLocalPlaybackFailed(error));
+        _audioPlayer.PlaybackEnded += ended => PostToUi(() => HandleLocalPlaybackEnded(ended));
+        _audioPlayer.PlaybackFailed += failure => PostToUi(() => HandleLocalPlaybackFailed(failure));
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(PlaybackPollMs) };
         _timer.Tick += Timer_Tick;
         _cdMonitorTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _cdMonitorTimer.Tick += CdMonitorTimer_Tick;
+        _audioEndpointTimer = new DispatcherTimer();
+        _audioEndpointTimer.Tick += AudioEndpointTimer_Tick;
+        _audioEndpointMonitor = new AudioEndpointMonitor();
+        _audioEndpointMonitor.EndpointChanged += AudioEndpointMonitor_EndpointChanged;
     }
 
     /// <summary>
@@ -141,6 +167,10 @@ public partial class MainWindow : Window
         {
             // The Dispatcher shut down between the check above and the post.
         }
+        catch (InvalidOperationException)
+        {
+            // The Dispatcher no longer accepts work during the final shutdown transition.
+        }
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -151,6 +181,7 @@ public partial class MainWindow : Window
         _cdMonitorTimer.Start();
         // Meter the PC's audio output so the disc can react to real sound, CD included.
         _systemMeter.Start();
+        QueueAudioEndpointProbe(0);
         ApplyLibraryControlsEnabled(true);
         UpdateEmptyState();
         await DetectCdsAsync(loadExistingDisc: true);
@@ -362,7 +393,30 @@ public partial class MainWindow : Window
         var current = _tracks[_currentIndex];
         if (current.Source == TrackSource.File)
         {
-            if (_audioPlayer.IsPlaying) _audioPlayer.Pause();
+            var recovery = RecoveryForCurrentTrack();
+            if (recovery is not null && !_audioPlayer.IsPlaying && !_audioPlayer.IsPaused)
+            {
+                recovery.ResumeRequested = true;
+                recovery.RestartInProgress = false;
+                recovery.WaitAttempts = 0;
+                recovery.RestartAttempts = 0;
+                SetStatus("Connecting audio output", "Waiting for the default speakers…");
+                QueueAudioEndpointProbe(0);
+                UpdatePlayButton();
+                return;
+            }
+
+            if (_audioPlayer.IsPlaying)
+            {
+                _audioPlayer.Pause();
+                // A user pause proves the recreated stream is healthy; it no longer needs
+                // the recovery watchdog, and the live reader retains the resume position.
+                if (_audioPlayer.IsPaused && recovery is not null)
+                {
+                    _localAudioRecovery = null;
+                    SetStatus(current.Title, "Playback paused");
+                }
+            }
             else if (_audioPlayer.IsPaused) _audioPlayer.Resume();
             else PlayTrack(_currentIndex);
         }
@@ -695,6 +749,7 @@ public partial class MainWindow : Window
     private void PlayTrackCore(int index, TimeSpan? position = null, bool announceSelection = false)
     {
         if (index < 0 || index >= _tracks.Count) return;
+        CancelLocalAudioRecovery();
         var track = _tracks[index];
 
         // Keep the cursor on whatever is actually being played. A track outside the
@@ -713,13 +768,21 @@ public partial class MainWindow : Window
                 _cdPlayer.Stop();
                 if (string.IsNullOrWhiteSpace(track.FilePath)) return;
                 SetLocalVolumeMode(true);
-                _audioPlayer.Play(track.FilePath);
+                if (_defaultAudioEndpoint is { IsAvailable: false })
+                {
+                    SetCurrentTrack(index);
+                    SetLocalPlaybackPosition(position ?? TimeSpan.Zero);
+                    BeginLocalAudioRecovery(index, position ?? TimeSpan.Zero, resumeRequested: true);
+                    QueueAudioEndpointProbe(0);
+                    return;
+                }
+
+                StartLocalPlayback(track.FilePath, position);
                 QueueProcessSessionVolume(1, expectCdMode: false);
-                if (position is not null) _audioPlayer.Seek(position.Value);
             }
             else
             {
-                _audioPlayer.Stop();
+                StopLocalPlayback();
                 SetLocalVolumeMode(false);
                 ResetCdPlaybackWatch(position);
                 // Bound only a selection that must stop before the next disc track.
@@ -746,9 +809,27 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            RestoreQueueToCurrentTrack();
-            SetStatus("Playback error", ex.Message);
-            ShowMessage("This track could not be played", ex.Message);
+            if (track.Source == TrackSource.File &&
+                !string.IsNullOrWhiteSpace(track.FilePath) &&
+                ex is AudioOutputException)
+            {
+                // A default endpoint can disappear between the last notification/probe and
+                // WaveOut.Init. Keep this nonmodal and let the same bounded recovery path
+                // distinguish a temporarily missing output from a track that cannot reopen.
+                SetCurrentTrack(index);
+                SetLocalPlaybackPosition(position ?? TimeSpan.Zero);
+                BeginLocalAudioRecovery(index, position ?? TimeSpan.Zero, resumeRequested: true, ex);
+                QueueAudioEndpointProbe(AudioEndpointDebounceMs);
+            }
+            else
+            {
+                RestoreQueueToCurrentTrack();
+                if (_currentIndex >= 0 && _currentIndex < _tracks.Count)
+                    _tracks[_currentIndex].IsPlaying = false;
+                SetStatus("Playback error", ex.Message);
+                ShowMessage("This track could not be played", ex.Message);
+                UpdatePlayButton();
+            }
         }
     }
 
@@ -856,6 +937,14 @@ public partial class MainWindow : Window
         if (current.Source == TrackSource.File)
         {
             SetPlaybackPollInterval(fast: false);
+            var recovery = RecoveryForCurrentTrack();
+            if (recovery is not null && !_audioPlayer.IsPlaying && !_audioPlayer.IsPaused)
+            {
+                SetLocalPlaybackPosition(recovery.Position);
+                UpdatePlayButton();
+                return;
+            }
+
             var filePosition = _audioPlayer.Position;
             if (!_isSeeking) ProgressSlider.Value = Math.Min(filePosition.TotalSeconds, ProgressSlider.Maximum);
             ElapsedText.Text = FormatTime(filePosition);
@@ -1038,7 +1127,13 @@ public partial class MainWindow : Window
         var position = TimeSpan.FromSeconds(ProgressSlider.Value);
         var current = _tracks[_currentIndex];
         if (current.Source == TrackSource.File)
-            _audioPlayer.Seek(position);
+        {
+            var recovery = RecoveryForCurrentTrack();
+            if (recovery is not null && !_audioPlayer.IsPlaying && !_audioPlayer.IsPaused)
+                recovery.Position = position;
+            else
+                _audioPlayer.Seek(position);
+        }
         else if (_cdPlayer.IsPaused)
             _cdPlayer.SeekWhilePaused(current.Number, position);
         else
@@ -1121,11 +1216,26 @@ public partial class MainWindow : Window
             ?? "No optical drive detected";
     }
 
+    private void StartLocalPlayback(string filePath, TimeSpan? position = null)
+    {
+        // Invalidate any callback already queued for the previous session before Play stops it.
+        _activeLocalPlaybackSessionId = null;
+        _activeLocalPlaybackSessionId = _audioPlayer.Play(filePath, position);
+    }
+
+    private void StopLocalPlayback()
+    {
+        _activeLocalPlaybackSessionId = null;
+        _audioPlayer.Stop();
+    }
+
     private void StopPlayback()
     {
-        _pendingLocalAdvance = false;
+        CancelLocalAudioRecovery();
+        _cdWaitingForAudioOutput = false;
+        _pendingLocalAdvance = null;
         SetPlaybackPollInterval(fast: false);
-        _audioPlayer.Stop();
+        StopLocalPlayback();
         _cdPlayer.Stop();
         ResetCdPlaybackWatch();
         if (_currentIndex >= 0 && _currentIndex < _tracks.Count) _tracks[_currentIndex].IsPlaying = false;
@@ -1138,16 +1248,22 @@ public partial class MainWindow : Window
         UpdatePlayButton();
     }
 
-    private void HandleLocalPlaybackEnded()
+    private bool IsCurrentLocalPlayback(long sessionId, string filePath) =>
+        _activeLocalPlaybackSessionId == sessionId &&
+        _currentIndex >= 0 && _currentIndex < _tracks.Count &&
+        _tracks[_currentIndex].Source == TrackSource.File &&
+        string.Equals(_tracks[_currentIndex].FilePath, filePath, StringComparison.OrdinalIgnoreCase);
+
+    private void HandleLocalPlaybackEnded(AudioPlaybackEnded ended)
     {
-        if (_currentIndex < 0 || _currentIndex >= _tracks.Count) return;
-        if (_tracks[_currentIndex].Source != TrackSource.File) return;
+        if (!IsCurrentLocalPlayback(ended.SessionId, ended.FilePath)) return;
+        CancelLocalAudioRecovery();
 
         if (PlaybackInteractionBlocked)
         {
             if (!_isClosing)
             {
-                _pendingLocalAdvance = true;
+                _pendingLocalAdvance = ended;
                 // The file has stopped even though its advance is deferred, so the button -
                 // and with it the bounce - has to stop claiming otherwise.
                 UpdatePlayButton();
@@ -1155,26 +1271,382 @@ public partial class MainWindow : Window
             return;
         }
 
+        _activeLocalPlaybackSessionId = null;
+
         if (AdvanceQueue()) return;
         HandlePlaybackComplete();
     }
 
-    private void HandleLocalPlaybackFailed(Exception error)
+    private void HandleLocalPlaybackFailed(AudioPlaybackFailure failure)
     {
         if (_isClosing) return;
+        if (!IsCurrentLocalPlayback(failure.SessionId, failure.FilePath)) return;
+        _activeLocalPlaybackSessionId = null;
 
-        if (_currentIndex >= 0 && _currentIndex < _tracks.Count &&
-            _tracks[_currentIndex].Source == TrackSource.File)
+        if (failure.Kind == AudioPlaybackFailureKind.Media)
+        {
+            CancelLocalAudioRecovery();
             _tracks[_currentIndex].IsPlaying = false;
+            SetStatus("Playback error", failure.Error.Message);
+            ShowMessage("This track could not be played", failure.Error.Message);
+            UpdatePlayButton();
+            return;
+        }
 
-        SetStatus("Playback error", error.Message);
-        ShowMessage("This track could not be played", error.Message);
+        var position = failure.Position > TimeSpan.Zero
+            ? failure.Position
+            : TimeSpan.FromSeconds(ProgressSlider.Value);
+        BeginLocalAudioRecovery(_currentIndex, position, resumeRequested: true, failure.Error);
+        QueueAudioEndpointProbe(AudioEndpointDebounceMs);
+    }
+
+    private void BeginLocalAudioRecovery(
+        int trackIndex,
+        TimeSpan position,
+        bool resumeRequested,
+        Exception? error = null)
+    {
+        if (trackIndex < 0 || trackIndex >= _tracks.Count) return;
+        var track = _tracks[trackIndex];
+        if (track.Source != TrackSource.File || string.IsNullOrWhiteSpace(track.FilePath)) return;
+
+        position = position < TimeSpan.Zero
+            ? TimeSpan.Zero
+            : position > track.Duration ? track.Duration : position;
+
+        if (_localAudioRecovery is not { } recovery ||
+            recovery.TrackIndex != trackIndex ||
+            !string.Equals(recovery.FilePath, track.FilePath, StringComparison.OrdinalIgnoreCase))
+        {
+            recovery = new LocalAudioRecoveryState(
+                trackIndex,
+                track.FilePath,
+                position,
+                resumeRequested,
+                _audioEndpointNotificationEpoch);
+            _localAudioRecovery = recovery;
+        }
+        else
+        {
+            recovery.Position = position;
+            recovery.ResumeRequested |= resumeRequested;
+        }
+
+        recovery.RestartInProgress = false;
+        if (error is not null) recovery.LastError = error;
+
+        StopLocalPlayback();
+        track.IsPlaying = false;
+        SetLocalPlaybackPosition(position);
+        SetStatus(
+            _defaultAudioEndpoint is { IsAvailable: false }
+                ? "Audio output disconnected"
+                : "Reconnecting audio output",
+            "Waiting for the default speakers…");
         UpdatePlayButton();
     }
+
+    private LocalAudioRecoveryState? RecoveryForCurrentTrack() =>
+        _localAudioRecovery is { } recovery && recovery.TrackIndex == _currentIndex
+            ? recovery
+            : null;
+
+    private void CancelLocalAudioRecovery() => _localAudioRecovery = null;
+
+    private void SetLocalPlaybackPosition(TimeSpan position)
+    {
+        if (_currentIndex < 0 || _currentIndex >= _tracks.Count) return;
+        var duration = _tracks[_currentIndex].Duration;
+        position = position < TimeSpan.Zero
+            ? TimeSpan.Zero
+            : position > duration ? duration : position;
+        if (!_isSeeking)
+            ProgressSlider.Value = Math.Min(position.TotalSeconds, ProgressSlider.Maximum);
+        ElapsedText.Text = FormatTime(position);
+    }
+
+    private void AudioEndpointMonitor_EndpointChanged(object? sender, EventArgs e) =>
+        PostToUi(() =>
+        {
+            // A later notification wakes recovery after bounded polling ended. The debounce
+            // collapses Bluetooth's added/state/property/default event burst. The epoch grants
+            // one fresh bounded retry batch even when that device retains the same endpoint ID.
+            _audioEndpointNotificationEpoch++;
+            QueueAudioEndpointProbe(AudioEndpointDebounceMs);
+        });
+
+    private void QueueAudioEndpointProbe(int delayMs)
+    {
+        if (_isClosing) return;
+        _audioEndpointProbeGeneration++;
+        if (_audioEndpointProbeInFlight)
+        {
+            _audioEndpointProbePending = true;
+            _audioEndpointPendingDelayMs = Math.Min(_audioEndpointPendingDelayMs, Math.Max(1, delayMs));
+            return;
+        }
+
+        ScheduleAudioEndpointProbe(delayMs);
+    }
+
+    private void ScheduleAudioEndpointProbe(int delayMs)
+    {
+        _audioEndpointTimer.Stop();
+        _audioEndpointTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, delayMs));
+        _audioEndpointTimer.Start();
+    }
+
+    private async void AudioEndpointTimer_Tick(object? sender, EventArgs e)
+    {
+        _audioEndpointTimer.Stop();
+        if (_audioEndpointProbeInFlight)
+        {
+            _audioEndpointProbePending = true;
+            _audioEndpointPendingDelayMs = Math.Min(_audioEndpointPendingDelayMs, AudioEndpointDebounceMs);
+            return;
+        }
+
+        _audioEndpointProbeInFlight = true;
+        var generation = _audioEndpointProbeGeneration;
+        AudioEndpointSnapshot snapshot;
+        Exception? probeError = null;
+
+        try
+        {
+            snapshot = await Task.Run(() =>
+            {
+                _audioEndpointMonitor.TryRegister();
+                return AudioEndpointMonitor.GetDefaultRenderEndpoint();
+            });
+        }
+        catch (Exception ex)
+        {
+            // async void timer callbacks must never leak a failure to WPF. Treat an unusual
+            // probe failure exactly like a temporarily unavailable Windows Audio service.
+            snapshot = AudioEndpointSnapshot.Unavailable;
+            probeError = ex;
+        }
+
+        try
+        {
+            if (!_isClosing && generation == _audioEndpointProbeGeneration)
+                HandleAudioEndpointSnapshot(snapshot, probeError);
+        }
+        catch (Exception ex)
+        {
+            // No exception may escape an async-void DispatcherTimer callback.
+            if (!_isClosing) SetStatus("Audio output check failed", ex.Message);
+        }
+        finally
+        {
+            _audioEndpointProbeInFlight = false;
+            if (_isClosing)
+            {
+                _audioEndpointProbePending = false;
+                _audioEndpointPendingDelayMs = int.MaxValue;
+            }
+            else if (_audioEndpointProbePending)
+            {
+                var pendingDelay = _audioEndpointPendingDelayMs;
+                _audioEndpointProbePending = false;
+                _audioEndpointPendingDelayMs = int.MaxValue;
+                ScheduleAudioEndpointProbe(pendingDelay == int.MaxValue
+                    ? AudioEndpointDebounceMs
+                    : pendingDelay);
+            }
+        }
+    }
+
+    private void HandleAudioEndpointSnapshot(AudioEndpointSnapshot snapshot, Exception? probeError = null)
+    {
+        var previous = _defaultAudioEndpoint;
+        _defaultAudioEndpoint = snapshot;
+
+        var endpointChanged = previous is not null &&
+            (previous.IsAvailable != snapshot.IsAvailable ||
+             !string.Equals(previous.Id, snapshot.Id, StringComparison.Ordinal));
+
+        if (RecoveryForCurrentTrack() is { } recovery)
+        {
+            if (probeError is not null) recovery.LastError = probeError;
+            if (recovery.LastNotificationEpoch != _audioEndpointNotificationEpoch)
+            {
+                recovery.LastNotificationEpoch = _audioEndpointNotificationEpoch;
+                recovery.WaitAttempts = 0;
+                recovery.RestartAttempts = 0;
+            }
+            if (endpointChanged && snapshot.IsAvailable && previous is { IsAvailable: false })
+            {
+                recovery.WaitAttempts = 0;
+                recovery.RestartAttempts = 0;
+            }
+
+            if (recovery.RestartInProgress)
+            {
+                if (_audioPlayer.IsPlaying &&
+                    Environment.TickCount64 - recovery.RestartStartedTicks >= AudioRecoveryStabilityMs)
+                {
+                    CompleteLocalAudioRecovery(snapshot);
+                    return;
+                }
+
+                if (_audioPlayer.IsPlaying)
+                {
+                    var remaining = AudioRecoveryStabilityMs -
+                                    (Environment.TickCount64 - recovery.RestartStartedTicks);
+                    QueueAudioEndpointProbe((int)Math.Max(1, remaining));
+                    return;
+                }
+
+                // PlaybackStopped normally updates this first. This fallback covers an output
+                // implementation that simply returns to Stopped without raising an error.
+                recovery.RestartInProgress = false;
+            }
+
+            if (!snapshot.IsAvailable)
+            {
+                WaitForLocalAudioEndpoint(recovery);
+                return;
+            }
+
+            if (!recovery.ResumeRequested)
+            {
+                SetStatus("Audio output connected", $"{EndpointName(snapshot)} · Press Play to resume");
+                UpdatePlayButton();
+                return;
+            }
+
+            TryRestartLocalPlayback(recovery, snapshot);
+            return;
+        }
+
+        if (!endpointChanged || _currentIndex < 0 || _currentIndex >= _tracks.Count) return;
+        var current = _tracks[_currentIndex];
+
+        if (current.Source == TrackSource.File && (_audioPlayer.IsPlaying || _audioPlayer.IsPaused))
+        {
+            var resumeRequested = _audioPlayer.IsPlaying;
+            var position = _audioPlayer.Position;
+            BeginLocalAudioRecovery(_currentIndex, position, resumeRequested);
+
+            if (snapshot.IsAvailable && resumeRequested)
+                TryRestartLocalPlayback(_localAudioRecovery!, snapshot);
+            else if (!snapshot.IsAvailable)
+                WaitForLocalAudioEndpoint(_localAudioRecovery!);
+            else
+                SetStatus("Audio output connected", $"{EndpointName(snapshot)} · Press Play to resume");
+            return;
+        }
+
+        // MCI/Wave CD playback is routed by Windows and normally follows the new default
+        // endpoint itself. Keep the physical transport running; just explain temporary silence.
+        if (current.Source == TrackSource.CompactDisc && _speakerActive && !snapshot.IsAvailable)
+        {
+            _cdWaitingForAudioOutput = true;
+            SetStatus("Audio output disconnected", "CD playback will continue when speakers reconnect");
+        }
+        else if (_cdWaitingForAudioOutput && snapshot.IsAvailable)
+        {
+            _cdWaitingForAudioOutput = false;
+            SetStatus("Audio output connected", EndpointName(snapshot));
+        }
+    }
+
+    private void WaitForLocalAudioEndpoint(LocalAudioRecoveryState recovery)
+    {
+        recovery.RestartInProgress = false;
+        SetStatus(
+            "Audio output disconnected",
+            recovery.ResumeRequested
+                ? "Waiting for speakers; playback will resume automatically"
+                : "Reconnect speakers, then press Play to resume");
+        UpdatePlayButton();
+
+        if (!recovery.ResumeRequested) return;
+        if (++recovery.WaitAttempts < AudioRecoveryMaxWaitAttempts)
+        {
+            QueueAudioEndpointProbe(AudioRecoveryRetryMs);
+            return;
+        }
+
+        // Stop active polling after a short bounded window. IMMNotificationClient remains
+        // registered, so connecting Bluetooth later wakes this same recovery automatically.
+        SetStatus("No audio output", "Reconnect speakers; Aurora will resume when Windows detects them");
+    }
+
+    private void TryRestartLocalPlayback(LocalAudioRecoveryState recovery, AudioEndpointSnapshot endpoint)
+    {
+        if (recovery.TrackIndex != _currentIndex ||
+            _currentIndex < 0 || _currentIndex >= _tracks.Count ||
+            !string.Equals(_tracks[_currentIndex].FilePath, recovery.FilePath, StringComparison.OrdinalIgnoreCase))
+        {
+            CancelLocalAudioRecovery();
+            return;
+        }
+
+        if (!string.Equals(recovery.LastEndpointId, endpoint.Id, StringComparison.Ordinal))
+        {
+            recovery.LastEndpointId = endpoint.Id;
+            recovery.RestartAttempts = 0;
+        }
+
+        if (recovery.RestartAttempts >= AudioRecoveryMaxRestartAttempts)
+        {
+            _tracks[_currentIndex].IsPlaying = false;
+            SetStatus(
+                "Could not resume playback",
+                recovery.LastError?.Message ?? "Reconnect the speakers or press Play to try again");
+            UpdatePlayButton();
+            return;
+        }
+
+        recovery.RestartAttempts++;
+        recovery.RestartInProgress = true;
+        recovery.RestartStartedTicks = Environment.TickCount64;
+
+        try
+        {
+            StartLocalPlayback(recovery.FilePath, recovery.Position);
+            QueueProcessSessionVolume(1, expectCdMode: false);
+            _tracks[_currentIndex].IsPlaying = true;
+            SetLocalPlaybackPosition(recovery.Position);
+            SetStatus("Audio output connected", $"{EndpointName(endpoint)} · Resuming…");
+            UpdatePlayButton();
+            QueueAudioEndpointProbe(AudioRecoveryStabilityMs);
+        }
+        catch (Exception ex)
+        {
+            recovery.LastError = ex;
+            recovery.RestartInProgress = false;
+            SetStatus("Connecting audio output", $"{EndpointName(endpoint)} is not ready yet…");
+            if (recovery.RestartAttempts < AudioRecoveryMaxRestartAttempts)
+                QueueAudioEndpointProbe(AudioRecoveryRetryMs);
+            else
+            {
+                _tracks[_currentIndex].IsPlaying = false;
+                SetStatus("Could not resume playback", ex.Message);
+                UpdatePlayButton();
+            }
+        }
+    }
+
+    private void CompleteLocalAudioRecovery(AudioEndpointSnapshot endpoint)
+    {
+        var recovery = RecoveryForCurrentTrack();
+        if (recovery is null) return;
+        _localAudioRecovery = null;
+        _tracks[_currentIndex].IsPlaying = true;
+        SetStatus("Audio output connected", $"{EndpointName(endpoint)} · Resumed at {FormatTime(recovery.Position)}");
+        UpdatePlayButton();
+    }
+
+    private static string EndpointName(AudioEndpointSnapshot endpoint) =>
+        string.IsNullOrWhiteSpace(endpoint.Name) ? "Default audio output" : endpoint.Name;
 
     /// <summary>Called once the queue is exhausted, for either source.</summary>
     private void HandlePlaybackComplete()
     {
+        CancelLocalAudioRecovery();
         SetPlaybackPollInterval(fast: false);
         var wasCd = _currentIndex >= 0 && _currentIndex < _tracks.Count &&
                     _tracks[_currentIndex].Source == TrackSource.CompactDisc;
@@ -1423,10 +1895,10 @@ public partial class MainWindow : Window
         _isLibraryBusy = false;
         if (!_isClosing) ApplyLibraryControlsEnabled(true);
 
-        if (_pendingLocalAdvance && !PlaybackInteractionBlocked)
+        if (_pendingLocalAdvance is { } ended && !PlaybackInteractionBlocked)
         {
-            _pendingLocalAdvance = false;
-            HandleLocalPlaybackEnded();
+            _pendingLocalAdvance = null;
+            HandleLocalPlaybackEnded(ended);
         }
     }
 
@@ -1607,6 +2079,10 @@ public partial class MainWindow : Window
         _lookupGeneration++;
         _timer.Stop();
         _cdMonitorTimer.Stop();
+        _audioEndpointTimer.Stop();
+        _audioEndpointMonitor.EndpointChanged -= AudioEndpointMonitor_EndpointChanged;
+        _audioEndpointMonitor.Dispose();
+        _activeLocalPlaybackSessionId = null;
         if (_speakerHooked)
         {
             CompositionTarget.Rendering -= Speaker_OnRendering;
@@ -1618,6 +2094,26 @@ public partial class MainWindow : Window
         // while the drive finishes. The MCI pump is a background thread and winmm releases
         // the alias with the process, so nothing is left behind by not waiting.
         DisposeCdPlayerOffUiThread(_cdPlayer);
+    }
+
+    private sealed class LocalAudioRecoveryState(
+        int trackIndex,
+        string filePath,
+        TimeSpan position,
+        bool resumeRequested,
+        long lastNotificationEpoch)
+    {
+        public int TrackIndex { get; } = trackIndex;
+        public string FilePath { get; } = filePath;
+        public TimeSpan Position { get; set; } = position;
+        public bool ResumeRequested { get; set; } = resumeRequested;
+        public int WaitAttempts { get; set; }
+        public int RestartAttempts { get; set; }
+        public bool RestartInProgress { get; set; }
+        public long RestartStartedTicks { get; set; }
+        public string? LastEndpointId { get; set; }
+        public long LastNotificationEpoch { get; set; } = lastNotificationEpoch;
+        public Exception? LastError { get; set; }
     }
 
     private sealed record AutoLoadRetryState(int Attempts, DateTimeOffset NextAttempt);

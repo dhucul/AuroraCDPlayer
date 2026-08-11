@@ -1,21 +1,23 @@
+using NAudio;
 using NAudio.Wave;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace AuroraCDPlayer.Services;
 
 public sealed class AudioPlayerService : IDisposable
 {
-    private IWavePlayer? _output;
-    private WaveStream? _reader;
-    private bool _stopRequested;
+    private readonly object _sessionGate = new();
+    private PlaybackSession? _session;
+    private long _nextSessionId;
 
-    public event EventHandler? PlaybackEnded;
-    public event Action<Exception>? PlaybackFailed;
+    public event Action<AudioPlaybackEnded>? PlaybackEnded;
+    public event Action<AudioPlaybackFailure>? PlaybackFailed;
 
-    public bool IsPlaying => _output?.PlaybackState == PlaybackState.Playing;
-    public bool IsPaused => _output?.PlaybackState == PlaybackState.Paused;
-    public TimeSpan Position => Read(static reader => reader.CurrentTime);
-    public TimeSpan Duration => Read(static reader => reader.TotalTime);
+    public bool IsPlaying => ReadOutputState() == PlaybackState.Playing;
+    public bool IsPaused => ReadOutputState() == PlaybackState.Paused;
+    public TimeSpan Position => ReadReader(static reader => reader.CurrentTime);
+    public TimeSpan Duration => ReadReader(static reader => reader.TotalTime);
     public float Volume { get; private set; } = 0.8f;
 
     public TimeSpan GetDuration(string filePath)
@@ -24,85 +26,119 @@ public sealed class AudioPlayerService : IDisposable
         return reader.TotalTime;
     }
 
-    public void Play(string filePath)
+    /// <summary>
+    /// Starts a new playback session and returns its identity. Reader/decoder failures retain
+    /// their original type; failures after the reader is ready are wrapped as output failures
+    /// so the UI does not mistake a missing or corrupt file for disconnected speakers.
+    /// </summary>
+    public long Play(string filePath, TimeSpan? position = null)
     {
         Stop();
+
+        WaveStream? reader = null;
         try
         {
-            _stopRequested = false;
-            _reader = CreateReader(filePath);
-            _output = new WaveOutEvent { DesiredLatency = 120, Volume = Volume };
-            _output.PlaybackStopped += OnPlaybackStopped;
-            _output.Init(_reader);
-            _output.Play();
+            reader = CreateReader(filePath);
+            if (position is not null)
+                reader.CurrentTime = ClampPosition(reader, position.Value);
         }
         catch
         {
-            Stop();
+            try { reader?.Dispose(); } catch { /* best-effort */ }
             throw;
+        }
+
+        IWavePlayer? output = null;
+        PlaybackSession? session = null;
+        var installed = false;
+        try
+        {
+            output = new WaveOutEvent { DesiredLatency = 120, Volume = Volume };
+            output.Init(reader);
+
+            session = new PlaybackSession(
+                Interlocked.Increment(ref _nextSessionId),
+                filePath,
+                output,
+                reader);
+            output.PlaybackStopped += OnPlaybackStopped;
+            InstallSession(session);
+            installed = true;
+            output.Play();
+            return session.Id;
+        }
+        catch (Exception error)
+        {
+            if (session is not null)
+            {
+                if (installed)
+                {
+                    var owned = TryTakeSession(session);
+                    if (owned is not null) DisposeSession(owned, stopOutput: true);
+                }
+                else
+                {
+                    DisposeSession(session, stopOutput: true);
+                }
+            }
+            else
+            {
+                DisposeUninstalled(output, reader);
+            }
+
+            throw new AudioOutputException("The default audio output could not be opened.", error);
         }
     }
 
-    public void Pause() => _output?.Pause();
-    public void Resume() => _output?.Play();
+    public void Pause() => ControlOutput(static output => output.Pause());
+    public void Resume() => ControlOutput(static output => output.Play());
 
     public void Stop()
     {
-        _stopRequested = true;
-
-        var output = _output;
-        var reader = _reader;
-        _output = null;
-        _reader = null;
-
-        if (output is not null)
-        {
-            output.PlaybackStopped -= OnPlaybackStopped;
-            try { output.Stop(); }
-            catch { /* The audio endpoint may already be unavailable. */ }
-            try { output.Dispose(); }
-            catch { /* Best-effort teardown. */ }
-        }
-
-        try { reader?.Dispose(); }
-        catch { /* Best-effort teardown. */ }
+        var session = TakeCurrentSession();
+        if (session is not null) DisposeSession(session, stopOutput: true);
     }
 
     public void Seek(TimeSpan position)
     {
-        // Same single-read-then-guard shape as Read(): playback can stop underneath a seek.
-        var reader = _reader;
-        if (reader is null) return;
-        try
+        lock (_sessionGate)
         {
-            reader.CurrentTime = position < TimeSpan.Zero
-                ? TimeSpan.Zero
-                : position > reader.TotalTime ? reader.TotalTime : position;
-        }
-        catch (ObjectDisposedException)
-        {
-            // The stream was torn down while we were seeking; nothing to seek.
+            if (_session is not { } session) return;
+            try
+            {
+                session.Reader.CurrentTime = ClampPosition(session.Reader, position);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Defensive only: owned readers are never disposed while still installed.
+            }
         }
     }
 
     public void SetVolume(double volume)
     {
         Volume = (float)Math.Clamp(volume, 0, 1);
-        if (_output is not null) _output.Volume = Volume;
+        ControlOutput(output => output.Volume = Volume);
     }
 
-    /// <summary>
-    /// Reads a property of the live reader. Stop() clears the field and only then disposes
-    /// the stream, so a caller that grabbed the reference in between would otherwise
-    /// dereference a disposed WaveStream. Both the single field read and the catch are
-    /// load-bearing: the UI polls this on every timer tick.
-    /// </summary>
-    private TimeSpan Read(Func<WaveStream, TimeSpan> get)
+    private PlaybackState ReadOutputState()
     {
-        var reader = _reader;
-        if (reader is null) return TimeSpan.Zero;
-        try { return get(reader); }
-        catch (ObjectDisposedException) { return TimeSpan.Zero; }
+        lock (_sessionGate)
+        {
+            if (_session is not { } session) return PlaybackState.Stopped;
+            try { return session.Output.PlaybackState; }
+            catch (ObjectDisposedException) { return PlaybackState.Stopped; }
+        }
+    }
+
+    private TimeSpan ReadReader(Func<WaveStream, TimeSpan> get)
+    {
+        lock (_sessionGate)
+        {
+            if (_session is not { } session) return TimeSpan.Zero;
+            try { return get(session.Reader); }
+            catch (ObjectDisposedException) { return TimeSpan.Zero; }
+        }
     }
 
     private static WaveStream CreateReader(string filePath)
@@ -113,23 +149,184 @@ public sealed class AudioPlayerService : IDisposable
             : new AudioFileReader(filePath);
     }
 
+    private static TimeSpan ClampPosition(WaveStream reader, TimeSpan position) =>
+        position < TimeSpan.Zero
+            ? TimeSpan.Zero
+            : position > reader.TotalTime ? reader.TotalTime : position;
+
+    private void ControlOutput(Action<IWavePlayer> command)
+    {
+        IWavePlayer? failedOutput = null;
+        Exception? failure = null;
+
+        lock (_sessionGate)
+        {
+            if (_session is not { } session) return;
+            try
+            {
+                command(session.Output);
+            }
+            catch (Exception error)
+            {
+                failedOutput = session.Output;
+                failure = error;
+            }
+        }
+
+        if (failedOutput is not null && failure is not null)
+            HandleUnexpectedStop(failedOutput, failure, AudioPlaybackFailureKind.OutputDevice);
+    }
+
     private void OnPlaybackStopped(object? sender, StoppedEventArgs e)
     {
-        if (!ReferenceEquals(sender, _output) ||
-            _stopRequested)
-            return;
+        if (sender is not IWavePlayer output) return;
+        var kind = e.Exception is not null && IsOutputDeviceError(e.Exception)
+            ? AudioPlaybackFailureKind.OutputDevice
+            : AudioPlaybackFailureKind.Media;
+        HandleUnexpectedStop(output, e.Exception, kind);
+    }
 
-        var error = e.Exception;
-        Stop();
+    private void HandleUnexpectedStop(
+        IWavePlayer output,
+        Exception? error,
+        AudioPlaybackFailureKind failureKind)
+    {
+        var session = TryTakeSession(output);
+        if (session is null) return;
+
+        // This callback now owns the detached reader, so its position cannot suddenly come
+        // from a newer Play() while the old output is reporting its final event.
+        var position = ReadPosition(session.Reader);
+        DisposeSession(session, stopOutput: false);
 
         if (error is not null)
         {
-            PlaybackFailed?.Invoke(error);
+            try
+            {
+                PlaybackFailed?.Invoke(new AudioPlaybackFailure(
+                    session.Id,
+                    session.FilePath,
+                    error,
+                    position,
+                    failureKind));
+            }
+            catch
+            {
+                // Subscriber failures must not escape NAudio's callback thread.
+            }
             return;
         }
 
-        PlaybackEnded?.Invoke(this, EventArgs.Empty);
+        try { PlaybackEnded?.Invoke(new AudioPlaybackEnded(session.Id, session.FilePath)); }
+        catch { /* Subscriber failures must not escape NAudio's callback thread. */ }
+    }
+
+    private void InstallSession(PlaybackSession session)
+    {
+        lock (_sessionGate)
+        {
+            if (_session is not null)
+                throw new InvalidOperationException("A playback session is already active.");
+            _session = session;
+        }
+    }
+
+    private PlaybackSession? TakeCurrentSession()
+    {
+        lock (_sessionGate)
+        {
+            var session = _session;
+            _session = null;
+            return session;
+        }
+    }
+
+    private PlaybackSession? TryTakeSession(PlaybackSession expected)
+    {
+        lock (_sessionGate)
+        {
+            if (!ReferenceEquals(_session, expected)) return null;
+            _session = null;
+            return expected;
+        }
+    }
+
+    private PlaybackSession? TryTakeSession(IWavePlayer expectedOutput)
+    {
+        lock (_sessionGate)
+        {
+            if (_session is not { } session ||
+                !ReferenceEquals(session.Output, expectedOutput))
+                return null;
+            _session = null;
+            return session;
+        }
+    }
+
+    private void DisposeSession(PlaybackSession session, bool stopOutput)
+    {
+        session.Output.PlaybackStopped -= OnPlaybackStopped;
+        if (stopOutput)
+        {
+            try { session.Output.Stop(); }
+            catch { /* The audio endpoint may already be unavailable. */ }
+        }
+        try { session.Output.Dispose(); }
+        catch { /* Best-effort endpoint teardown. */ }
+        try { session.Reader.Dispose(); }
+        catch { /* Best-effort stream teardown. */ }
+    }
+
+    private static void DisposeUninstalled(IWavePlayer? output, WaveStream reader)
+    {
+        if (output is not null)
+        {
+            try { output.Stop(); } catch { /* best-effort */ }
+            try { output.Dispose(); } catch { /* best-effort */ }
+        }
+        try { reader.Dispose(); } catch { /* best-effort */ }
+    }
+
+    private static TimeSpan ReadPosition(WaveStream reader)
+    {
+        try { return reader.CurrentTime; }
+        catch (ObjectDisposedException) { return TimeSpan.Zero; }
+    }
+
+    private static bool IsOutputDeviceError(Exception error)
+    {
+        if (error is AudioOutputException or MmException) return true;
+        if (error is not COMException com) return false;
+
+        // WASAPI device invalidated, Windows Audio service stopped, or resources invalidated.
+        return com.HResult is unchecked((int)0x88890004) or
+                              unchecked((int)0x88890010) or
+                              unchecked((int)0x88890026);
     }
 
     public void Dispose() => Stop();
+
+    private sealed record PlaybackSession(
+        long Id,
+        string FilePath,
+        IWavePlayer Output,
+        WaveStream Reader);
 }
+
+public enum AudioPlaybackFailureKind
+{
+    Media,
+    OutputDevice
+}
+
+public sealed record AudioPlaybackEnded(long SessionId, string FilePath);
+
+public sealed record AudioPlaybackFailure(
+    long SessionId,
+    string FilePath,
+    Exception Error,
+    TimeSpan Position,
+    AudioPlaybackFailureKind Kind);
+
+public sealed class AudioOutputException(string message, Exception innerException)
+    : Exception(message, innerException);
