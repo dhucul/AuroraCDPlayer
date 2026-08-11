@@ -6,7 +6,7 @@
 ; Produces dist\AuroraCDPlayerSetup.exe from the self-contained publish in dist\publish.
 
 #define MyAppName "Aurora CD Player"
-#define MyAppVersion "1.0.7"
+#define MyAppVersion "1.0.8"
 #define MyAppPublisher "David Hucul"
 #define MyAppExeName "AuroraCDPlayer.exe"
 
@@ -37,7 +37,7 @@ OutputBaseFilename=AuroraCDPlayerSetup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-VersionInfoVersion=1.0.7.0
+VersionInfoVersion=1.0.8.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Setup
 

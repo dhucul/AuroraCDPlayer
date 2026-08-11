@@ -8,7 +8,7 @@
     <AssemblyName>AuroraCDPlayer</AssemblyName>
     <RootNamespace>AuroraCDPlayer</RootNamespace>
     <ApplicationIcon>Assets\AuroraCDPlayer.ico</ApplicationIcon>
-    <Version>1.0.7</Version>
+    <Version>1.0.8</Version>
     <Company>David Hucul</Company>
     <Product>Aurora CD Player</Product>
   </PropertyGroup>
