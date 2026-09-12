@@ -7,6 +7,16 @@ namespace AuroraCDPlayer.Services;
 
 public sealed class AudioPlayerService : IDisposable
 {
+    private readonly Func<IWavePlayer> _createOutput;
+    private readonly Func<string, WaveStream> _createReader;
+
+    public AudioPlayerService() : this(() => new WaveOutEvent { DesiredLatency = 120 }, CreateReader) { }
+    internal AudioPlayerService(Func<IWavePlayer> createOutput, Func<string, WaveStream> createReader)
+    {
+        _createOutput = createOutput;
+        _createReader = createReader;
+    }
+
     private readonly object _sessionGate = new();
     private PlaybackSession? _session;
     private long _nextSessionId;
@@ -22,7 +32,7 @@ public sealed class AudioPlayerService : IDisposable
 
     public TimeSpan GetDuration(string filePath)
     {
-        using var reader = CreateReader(filePath);
+        using var reader = _createReader(filePath);
         return reader.TotalTime;
     }
 
@@ -38,7 +48,7 @@ public sealed class AudioPlayerService : IDisposable
         WaveStream? reader = null;
         try
         {
-            reader = CreateReader(filePath);
+            reader = _createReader(filePath);
             if (position is not null)
                 reader.CurrentTime = ClampPosition(reader, position.Value);
         }
@@ -53,7 +63,8 @@ public sealed class AudioPlayerService : IDisposable
         var installed = false;
         try
         {
-            output = new WaveOutEvent { DesiredLatency = 120, Volume = Volume };
+            output = _createOutput();
+            output.Volume = Volume;
             output.Init(reader);
 
             session = new PlaybackSession(

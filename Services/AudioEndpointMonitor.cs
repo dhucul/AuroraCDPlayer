@@ -9,17 +9,25 @@ namespace AuroraCDPlayer.Services;
 /// signal the UI, which debounces the burst of events produced while a Bluetooth device moves
 /// through paired, connected, active, and default states.
 /// </summary>
-public sealed class AudioEndpointMonitor : IMMNotificationClient, IDisposable
+internal interface IAudioEndpointMonitor : IDisposable
 {
+    event EventHandler? EndpointChanged;
+    bool TryRegister();
+    AudioEndpointSnapshot GetSnapshot();
+}
+
+public sealed class AudioEndpointMonitor : IMMNotificationClient, IAudioEndpointMonitor
+{
+    private readonly object _registrationGate = new();
     private MMDeviceEnumerator? _enumerator;
     private int _disposed;
     private int _registrationInProgress;
 
     public event EventHandler? EndpointChanged;
 
-    public AudioEndpointMonitor()
+    public AudioEndpointMonitor(bool registerImmediately = true)
     {
-        TryRegister();
+        if (registerImmediately) TryRegister();
     }
 
     /// <summary>
@@ -38,15 +46,17 @@ public sealed class AudioEndpointMonitor : IMMNotificationClient, IDisposable
             candidate = new MMDeviceEnumerator();
             candidate.RegisterEndpointNotificationCallback(this);
 
-            if (Volatile.Read(ref _disposed) != 0)
+            lock (_registrationGate)
             {
-                ReleaseEnumerator(candidate);
-                return false;
+                if (_disposed == 0)
+                {
+                    _enumerator = candidate;
+                    candidate = null;
+                    return true;
+                }
             }
-
-            var existing = Interlocked.CompareExchange(ref _enumerator, candidate, null);
-            if (existing is not null) ReleaseEnumerator(candidate);
-            return true;
+            ReleaseEnumerator(candidate);
+            return false;
         }
         catch
         {
@@ -58,6 +68,8 @@ public sealed class AudioEndpointMonitor : IMMNotificationClient, IDisposable
             Volatile.Write(ref _registrationInProgress, 0);
         }
     }
+
+    AudioEndpointSnapshot IAudioEndpointMonitor.GetSnapshot() => GetDefaultRenderEndpoint();
 
     public static AudioEndpointSnapshot GetDefaultRenderEndpoint()
     {
@@ -100,9 +112,13 @@ public sealed class AudioEndpointMonitor : IMMNotificationClient, IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-
-        var enumerator = Interlocked.Exchange(ref _enumerator, null);
+        MMDeviceEnumerator? enumerator;
+        lock (_registrationGate)
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            enumerator = _enumerator;
+            _enumerator = null;
+        }
         if (enumerator is null) return;
         ReleaseEnumerator(enumerator);
     }

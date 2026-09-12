@@ -63,8 +63,8 @@ public partial class MainWindow : Window
 
     /// <summary>Indices into <see cref="_tracks"/> that playback will visit, in order.</summary>
     private readonly List<int> _playQueue = new();
-    private readonly AudioPlayerService _audioPlayer = new();
-    private CdDriveService _cdPlayer = new();
+    private readonly AudioPlayerService _audioPlayer;
+    private CdDriveService _cdPlayer;
     private readonly DispatcherTimer _timer;
     private readonly DispatcherTimer _cdMonitorTimer;
     private readonly HashSet<string> _knownMediaDrives = new(StringComparer.OrdinalIgnoreCase);
@@ -92,6 +92,13 @@ public partial class MainWindow : Window
     /// must be withheld during this window or they would queue behind the seek and block UI.
     /// </summary>
     private bool _isCdStarting;
+    private CdPlaybackStatus _cdStatus = CdPlaybackStatus.Stopped;
+    private long _cdTransportGeneration;
+    private bool _cdStatusPollInFlight;
+    private bool _cdNeedsReload;
+    private bool _localPlaybackComplete;
+    private bool _endpointNotificationsRegistered;
+    private readonly LatestVolumeWriter _volumeWriter = new(ProcessAudioSessionService.SetCurrentProcessVolume);
 
     /// <summary>The disc's own last track number, data tracks included.</summary>
     private int _discLastTrack;
@@ -103,8 +110,8 @@ public partial class MainWindow : Window
     private bool _verifyingDisc;
 
     // Now Playing disc bounce state (see Speaker_OnRendering).
-    private readonly SystemAudioMeter _systemMeter = new();
-    private readonly AudioEndpointMonitor _audioEndpointMonitor;
+    private readonly SystemAudioMeter _systemMeter;
+    private readonly IAudioEndpointMonitor _audioEndpointMonitor;
     private readonly DispatcherTimer _audioEndpointTimer;
     private bool _speakerHooked;
     private bool _speakerActive;
@@ -122,15 +129,20 @@ public partial class MainWindow : Window
     private bool _cdWaitingForAudioOutput;
 
     private long _operationGeneration;
-    private long _volumeGeneration;
-    private long _lookupGeneration;
+        private long _lookupGeneration;
     private string _driveSnapshotSignature = "<uninitialized>";
 
     private bool PlaybackInteractionBlocked =>
         _isCdStarting || _verifyingDisc || _isLibraryBusy || _isClosing;
 
-    public MainWindow()
+    public MainWindow() : this(new CdDriveService(), new SystemAudioMeter(), new AudioEndpointMonitor()) { }
+
+    internal MainWindow(CdDriveService cdPlayer, SystemAudioMeter systemMeter, IAudioEndpointMonitor endpointMonitor, AudioPlayerService? audioPlayer = null)
     {
+        _cdPlayer = cdPlayer;
+        _audioPlayer = audioPlayer ?? new AudioPlayerService();
+        _systemMeter = systemMeter;
+        _audioEndpointMonitor = endpointMonitor;
         InitializeComponent();
         TrackList.ItemsSource = _tracks;
         // Rebuilding the list replaces the rows the ticks live on, so the header box and
@@ -145,7 +157,6 @@ public partial class MainWindow : Window
         _cdMonitorTimer.Tick += CdMonitorTimer_Tick;
         _audioEndpointTimer = new DispatcherTimer();
         _audioEndpointTimer.Tick += AudioEndpointTimer_Tick;
-        _audioEndpointMonitor = new AudioEndpointMonitor();
         _audioEndpointMonitor.EndpointChanged += AudioEndpointMonitor_EndpointChanged;
     }
 
@@ -203,8 +214,10 @@ public partial class MainWindow : Window
         {
             if (dialog.ShowDialog(this) != true) return;
 
-            StopPlayback();
-            _cdPlayer.Close();
+            await StopPlaybackAsync();
+            if (_isClosing) return;
+            await _cdPlayer.CloseAsync();
+            if (_isClosing) return;
             _isCdLoaded = false;
             _loadedCdRoot = null;
             _loadedDiscSignature = null;
@@ -308,27 +321,27 @@ public partial class MainWindow : Window
         try
         {
             SetStatus("Reading compact disc…", selectedDrive.DisplayName);
-            var disc = await Task.Run(() => candidate.LoadDisc(selectedDrive.Root));
+            var disc = await candidate.LoadDiscAsync(selectedDrive.Root);
             if (_isClosing)
             {
                 DisposeCdPlayerOffUiThread(candidate);
                 return false;
             }
 
-            StopPlayback();
+            await StopPlaybackAsync();
+            if (_isClosing) { DisposeCdPlayerOffUiThread(candidate); return false; }
             var previousPlayer = _cdPlayer;
             _cdPlayer = candidate;
             DisposeCdPlayerOffUiThread(previousPlayer);
 
-            // Retires any lookup still in flight for the disc being replaced. It cannot be
-            // left to QueueAlbumLookup below, which does not run when the new disc has
-            // CD-Text of its own - the stale reply would then land on top of it.
+            // Retire replies for the previous library before publishing the new rows.
             _lookupGeneration++;
 
             _tracks.Clear();
             foreach (var track in disc.Tracks) _tracks.Add(track);
             _discLastTrack = disc.LastTrackNumber;
             _isCdLoaded = true;
+            _cdNeedsReload = false;
             _loadedCdRoot = selectedDrive.Root;
             _loadedDiscSignature = disc.Toc is null ? null : CdDriveService.DiscSignature(disc.Toc);
             _knownMediaDrives.Add(selectedDrive.Root);
@@ -351,7 +364,7 @@ public partial class MainWindow : Window
             });
 
             // Only worth asking the internet when the disc could not name itself.
-            if (!disc.HasCdText && disc.Toc is not null) QueueAlbumLookup(disc.Toc);
+            if (disc.Toc is not null) QueueAlbumLookup(disc.Toc, disc.Metadata);
             return true;
         }
         catch (Exception ex)
@@ -428,16 +441,19 @@ public partial class MainWindow : Window
             {
                 PlayTrack(_currentIndex);
             }
-            else if (_cdPlayer.IsPlaying)
+            else if (_cdStatus.IsPlaying)
             {
-                _cdPlayer.Pause();
+                _ = PauseCdAsync();
             }
-            else if (_cdPlayer.IsPaused)
+            else if (_cdStatus.IsPaused)
             {
                 // Re-enter through verified play rather than trusting the in-memory paused
                 // flag: a physical tray swap does not clear that flag in the MCI service.
-                var pausedPosition = _cdPlayer.GetPosition().Position;
-                PlayTrack(_currentIndex, pausedPosition);
+                if (_cdStatus.Track != current.Number)
+                {
+                    if (!AdvanceQueue()) HandlePlaybackComplete();
+                }
+                else PlayTrack(_currentIndex, _cdStatus.Position);
             }
             else
             {
@@ -656,21 +672,11 @@ public partial class MainWindow : Window
         if (index < 0 || index >= _tracks.Count) return;
         if (PlaybackInteractionBlocked) return;
 
-        // A fresh CD start is the one moment the disc could have been swapped under us without
-        // the transport state proving otherwise (a swap needs an open tray, which stops play).
-        // Confirm which disc is actually in the drive before committing - reading the TOC costs
-        // nothing extra here, since starting playback spins the drive up anyway. Auto-advance
-        // and seeks while actively playing skip this; paused playback deliberately re-enters
-        // here because a physical tray swap does not clear the service's paused flag.
-        var isCdFreshStart = _tracks[index].Source == TrackSource.CompactDisc &&
-            _loadedDiscSignature is not null && _loadedCdRoot is not null &&
-            (_cdEnded || !_cdPlayer.IsPlaying);
-
-        if (isCdFreshStart)
+        // Verify the live transport asynchronously before deciding whether a TOC check is
+        // needed. A cached "playing" value may predate a physical tray swap.
+        if (_tracks[index].Source == TrackSource.CompactDisc && _loadedCdRoot is not null)
         {
-            // A check already in flight will decide what to play; don't stack another, and don't
-            // fall through to a play that would skip the check on the second press.
-            if (_verifyingDisc) return;
+            _cdTransportGeneration++;
             _verifyingDisc = true;
             ApplyLibraryControlsEnabled(enabled: true);
             _ = VerifyDiscThenPlayAsync(index, position, announceSelection);
@@ -691,21 +697,33 @@ public partial class MainWindow : Window
         {
             var root = _loadedCdRoot;
             var expected = _loadedDiscSignature;
-            if (root is null || expected is null)
+            if (root is null || (expected is null && !_cdNeedsReload))
             {
                 if (index >= 0 && index < _tracks.Count)
                     PlayTrackCore(index, position, announceSelection);
                 return;
             }
 
-            var current = await Task.Run(() => CdDriveService.ReadDiscSignature(root));
+            if (!_cdNeedsReload)
+            {
+                var playing = await _cdPlayer.IsPlayingAsync();
+                if (_isClosing) return;
+                _cdStatus = _cdStatus with { IsPlaying = playing };
+                if (!_cdEnded && playing)
+                {
+                    PlayTrackCore(index, position, announceSelection);
+                    return;
+                }
+            }
+
+            var current = await Task.Run(() => CdDriveService.ReadDiscSignature(root)).WaitAsync(TimeSpan.FromSeconds(15));
             if (_isClosing) return;
 
             // Same disc, an unreadable TOC, or the disc was ejected/replaced while we asked:
             // fall back to the play that was requested, if that row is still there.
-            if (current is null || !_isCdLoaded ||
+            if (!_cdNeedsReload && (current is null || !_isCdLoaded ||
                 !string.Equals(root, _loadedCdRoot, StringComparison.OrdinalIgnoreCase) ||
-                current.Equals(expected, StringComparison.Ordinal))
+                current.Equals(expected, StringComparison.Ordinal)))
             {
                 if (_isCdLoaded && index >= 0 && index < _tracks.Count &&
                     _tracks[index].Source == TrackSource.CompactDisc)
@@ -713,7 +731,12 @@ public partial class MainWindow : Window
                 return;
             }
 
-            // A different disc is in the drive than the one loaded. Load it, then play the top.
+            // A failed service must reopen even the same disc. Preserve the requested queue
+            // for that recovery; a genuinely different disc starts at its first audio track.
+            var sameDisc = current is not null && current.Equals(expected, StringComparison.Ordinal);
+            var requestedNumber = _tracks[index].Number;
+            var queuedNumbers = _playQueue.Select(i => _tracks[i].Number).ToArray();
+            var selectionQueue = _isSelectionQueue;
             if (!TryBeginLibraryOperation(out var operation, allowDiscVerification: true)) return;
             try
             {
@@ -729,8 +752,20 @@ public partial class MainWindow : Window
                     var loaded = await LoadCdFromDriveAsync(option, showErrors: false);
                     if (loaded && _tracks.Count > 0)
                     {
-                        UseFullQueue(0);
-                        PlayTrackCore(0);
+                        if (sameDisc)
+                        {
+                            _playQueue.Clear();
+                            _playQueue.AddRange(queuedNumbers.Select(FindTrackIndex).Where(i => i >= 0));
+                            _isSelectionQueue = selectionQueue;
+                            var retryIndex = FindTrackIndex(requestedNumber);
+                            _queuePosition = _playQueue.IndexOf(retryIndex);
+                            PlayTrackCore(retryIndex >= 0 ? retryIndex : 0, position, announceSelection);
+                        }
+                        else
+                        {
+                            UseFullQueue(0);
+                            PlayTrackCore(0);
+                        }
                     }
                 }
             }
@@ -738,6 +773,10 @@ public partial class MainWindow : Window
             {
                 EndLibraryOperation(operation);
             }
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosing) FailCdPlayback(ex);
         }
         finally
         {
@@ -765,7 +804,6 @@ public partial class MainWindow : Window
         {
             if (track.Source == TrackSource.File)
             {
-                _cdPlayer.Stop();
                 if (string.IsNullOrWhiteSpace(track.FilePath)) return;
                 SetLocalVolumeMode(true);
                 if (_defaultAudioEndpoint is { IsAvailable: false })
@@ -784,7 +822,6 @@ public partial class MainWindow : Window
             {
                 StopLocalPlayback();
                 SetLocalVolumeMode(false);
-                ResetCdPlaybackWatch(position);
                 // Bound only a selection that must stop before the next disc track.
                 // Repeat deliberately stays unbounded: some drives stutter throughout an
                 // MCI play that carries a hardware end point. The poll loop observes the
@@ -850,6 +887,8 @@ public partial class MainWindow : Window
 
             // Only once the drive has taken both commands: recording this first would
             // leave the tick loop waiting for a track that was never played.
+            ResetCdPlaybackWatch(position);
+            _cdStatus = new CdPlaybackStatus(track.Number, position ?? TimeSpan.Zero, true, false);
             _cdRequestedTrack = track.Number;
             _cdBounded = stopBefore is not null;
             QueueProcessSessionVolume(VolumeSlider.Value, expectCdMode: true);
@@ -869,9 +908,7 @@ public partial class MainWindow : Window
             // Still observe its exception, but never try to present UI during teardown.
             if (!_isClosing)
             {
-                RestoreQueueToCurrentTrack();
-                SetStatus("Playback error", ex.Message);
-                ShowMessage("This track could not be played", ex.Message);
+                FailCdPlayback(ex);
             }
         }
         finally
@@ -881,9 +918,62 @@ public partial class MainWindow : Window
         }
     }
 
+    private async Task PauseCdAsync()
+    {
+        SetCdStarting(true);
+        try
+        {
+            _cdStatus = await _cdPlayer.PauseAsync();
+            if (_currentIndex >= 0 && _currentIndex < _tracks.Count)
+                _tracks[_currentIndex].IsPlaying = false;
+        }
+        catch (Exception ex) { if (!_isClosing) FailCdPlayback(ex); }
+        finally
+        {
+            SetCdStarting(false);
+            if (!_isClosing) UpdatePlayButton();
+        }
+    }
+
+    private async Task StopCdAsync()
+    {
+        SetCdStarting(true);
+        _cdStatus = CdPlaybackStatus.Stopped;
+        try { await _cdPlayer.StopAsync(); }
+        catch
+        {
+            if (!_isClosing)
+            {
+                var failed = _cdPlayer;
+                _cdPlayer = new CdDriveService();
+                _cdNeedsReload = _isCdLoaded;
+                DisposeCdPlayerOffUiThread(failed);
+            }
+        }
+        finally { SetCdStarting(false); }
+    }
+
+    private void FailCdPlayback(Exception error)
+    {
+        _cdTransportGeneration++;
+        _cdStatus = CdPlaybackStatus.Stopped;
+        _cdNeedsReload = true;
+        var failedPlayer = _cdPlayer;
+        _cdPlayer = new CdDriveService();
+        DisposeCdPlayerOffUiThread(failedPlayer);
+        ResetCdPlaybackWatch();
+        _cdEnded = true;
+        RestoreQueueToCurrentTrack();
+        if (_currentIndex >= 0 && _currentIndex < _tracks.Count)
+            _tracks[_currentIndex].IsPlaying = false;
+        SetStatus("Playback error", error.Message);
+        UpdatePlayButton(false);
+    }
+
     private void SetCdStarting(bool starting)
     {
         _isCdStarting = starting;
+        if (starting) _cdTransportGeneration++;
         if (_isClosing) return;
         ApplyLibraryControlsEnabled(enabled: true);
     }
@@ -908,7 +998,7 @@ public partial class MainWindow : Window
         ProgressSlider.Maximum = Math.Max(1, track.Duration.TotalSeconds);
     }
 
-    private void Timer_Tick(object? sender, EventArgs e)
+    private async void Timer_Tick(object? sender, EventArgs e)
     {
         // Loopback only delivers while the output is actively rendering, and a capture started
         // during silence (or after the output was toggled off) never latches onto audio that
@@ -931,7 +1021,7 @@ public partial class MainWindow : Window
         }
 
         if (_currentIndex < 0 || _currentIndex >= _tracks.Count) return;
-        if (_isCdStarting) return;
+        if (_isCdStarting || _verifyingDisc) return;
         var current = _tracks[_currentIndex];
 
         if (current.Source == TrackSource.File)
@@ -945,6 +1035,7 @@ public partial class MainWindow : Window
                 return;
             }
 
+            if (_localPlaybackComplete) return;
             var filePosition = _audioPlayer.Position;
             if (!_isSeeking) ProgressSlider.Value = Math.Min(filePosition.TotalSeconds, ProgressSlider.Maximum);
             ElapsedText.Text = FormatTime(filePosition);
@@ -955,7 +1046,37 @@ public partial class MainWindow : Window
         // The disc is parked at its end; there is nothing to poll until the user acts.
         if (_cdEnded) return;
 
-        var status = _cdPlayer.GetPlaybackStatus();
+        if (_cdStatusPollInFlight) return;
+        var generation = _cdTransportGeneration;
+        var player = _cdPlayer;
+        _cdStatusPollInFlight = true;
+        CdPlaybackStatus status;
+        try
+        {
+            status = await player.GetPlaybackStatusAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosing && generation == _cdTransportGeneration && ReferenceEquals(player, _cdPlayer))
+                FailCdPlayback(ex);
+            return;
+        }
+        finally { _cdStatusPollInFlight = false; }
+        if (_isClosing || generation != _cdTransportGeneration || !ReferenceEquals(player, _cdPlayer)) return;
+        await ApplyCdPlaybackStatusAsync(status, current);
+    }
+
+    private async Task ApplyCdPlaybackStatusAsync(CdPlaybackStatus status, TrackInfo current)
+    {
+        _cdStatus = status;
+        if (status.IsPaused)
+        {
+            var pausedAt = status.Track == current.Number ? status.Position : current.Duration;
+            if (!_isSeeking) ProgressSlider.Value = Math.Min(pausedAt.TotalSeconds, ProgressSlider.Maximum);
+            ElapsedText.Text = FormatTime(pausedAt);
+            UpdatePlayButton(false);
+            return;
+        }
 
         // Until the drive actually reaches the track it was asked for, the track it
         // reports is still the previous one and must not be acted on.
@@ -1008,8 +1129,8 @@ public partial class MainWindow : Window
                     PlayQueuePosition(nextQueuePosition);
                 else
                 {
-                    _cdPlayer.Stop();
-                    HandlePlaybackComplete();
+                    await StopCdAsync();
+                    if (!_isClosing) HandlePlaybackComplete();
                 }
                 return;
             }
@@ -1120,7 +1241,7 @@ public partial class MainWindow : Window
         key is Key.Left or Key.Right or Key.Up or Key.Down or
             Key.PageUp or Key.PageDown or Key.Home or Key.End;
 
-    private void CommitProgressSeek()
+    private async void CommitProgressSeek()
     {
         _isSeeking = false;
         if (_currentIndex < 0 || PlaybackInteractionBlocked) return;
@@ -1134,8 +1255,17 @@ public partial class MainWindow : Window
             else
                 _audioPlayer.Seek(position);
         }
-        else if (_cdPlayer.IsPaused)
-            _cdPlayer.SeekWhilePaused(current.Number, position);
+        else if (_cdStatus.IsPaused)
+        {
+            SetCdStarting(true);
+            try
+            {
+                await _cdPlayer.SeekWhilePausedAsync(current.Number, position);
+                _cdStatus = new CdPlaybackStatus(current.Number, position, false, true);
+            }
+            catch (Exception ex) { if (!_isClosing) FailCdPlayback(ex); }
+            finally { SetCdStarting(false); }
+        }
         else
             PlayTrack(_currentIndex, position);
     }
@@ -1162,10 +1292,11 @@ public partial class MainWindow : Window
 
         try
         {
-            StopPlayback();
+            await StopPlaybackAsync();
+            if (_isClosing) return;
             await _cdPlayer.EjectAsync();
             if (_isClosing) return;
-            _cdPlayer.Close();
+            await _cdPlayer.CloseAsync();
             _isCdLoaded = false;
             _loadedCdRoot = null;
             _loadedDiscSignature = null;
@@ -1219,30 +1350,37 @@ public partial class MainWindow : Window
     private void StartLocalPlayback(string filePath, TimeSpan? position = null)
     {
         // Invalidate any callback already queued for the previous session before Play stops it.
+        _localPlaybackComplete = false;
         _activeLocalPlaybackSessionId = null;
         _activeLocalPlaybackSessionId = _audioPlayer.Play(filePath, position);
     }
 
     private void StopLocalPlayback()
     {
+        _localPlaybackComplete = false;
         _activeLocalPlaybackSessionId = null;
         _audioPlayer.Stop();
     }
 
-    private void StopPlayback()
+    private async Task StopPlaybackAsync()
     {
         CancelLocalAudioRecovery();
         _cdWaitingForAudioOutput = false;
         _pendingLocalAdvance = null;
         SetPlaybackPollInterval(fast: false);
         StopLocalPlayback();
-        _cdPlayer.Stop();
+        await StopCdAsync();
+        if (_isClosing) return;
         ResetCdPlaybackWatch();
         if (_currentIndex >= 0 && _currentIndex < _tracks.Count) _tracks[_currentIndex].IsPlaying = false;
         _playQueue.Clear();
         _queuePosition = -1;
         _isSelectionQueue = false;
         _currentIndex = -1;
+        NowTitle.Text = "Nothing playing";
+        NowArtist.Text = "Open files or load an audio CD";
+        DurationText.Text = "0:00";
+        ProgressSlider.Maximum = 1;
         ProgressSlider.Value = 0;
         ElapsedText.Text = "0:00";
         UpdatePlayButton();
@@ -1396,7 +1534,9 @@ public partial class MainWindow : Window
         _audioEndpointTimer.Start();
     }
 
-    private async void AudioEndpointTimer_Tick(object? sender, EventArgs e)
+    private async void AudioEndpointTimer_Tick(object? sender, EventArgs e) => await ProbeAudioEndpointAsync();
+
+    private async Task ProbeAudioEndpointAsync()
     {
         _audioEndpointTimer.Stop();
         if (_audioEndpointProbeInFlight)
@@ -1415,8 +1555,8 @@ public partial class MainWindow : Window
         {
             snapshot = await Task.Run(() =>
             {
-                _audioEndpointMonitor.TryRegister();
-                return AudioEndpointMonitor.GetDefaultRenderEndpoint();
+                _endpointNotificationsRegistered = _audioEndpointMonitor.TryRegister();
+                return _audioEndpointMonitor.GetSnapshot();
             });
         }
         catch (Exception ex)
@@ -1454,6 +1594,8 @@ public partial class MainWindow : Window
                     ? AudioEndpointDebounceMs
                     : pendingDelay);
             }
+            else if (!_endpointNotificationsRegistered)
+                ScheduleAudioEndpointProbe(5000);
         }
     }
 
@@ -1479,6 +1621,16 @@ public partial class MainWindow : Window
             {
                 recovery.WaitAttempts = 0;
                 recovery.RestartAttempts = 0;
+            }
+
+            if (recovery.RestartInProgress &&
+                (!snapshot.IsAvailable || !string.Equals(recovery.LastEndpointId, snapshot.Id, StringComparison.Ordinal)))
+            {
+                var position = _audioPlayer.Position;
+                if (position > TimeSpan.Zero) recovery.Position = position;
+                StopLocalPlayback();
+                recovery.RestartInProgress = false;
+                _tracks[_currentIndex].IsPlaying = false;
             }
 
             if (recovery.RestartInProgress)
@@ -1652,7 +1804,8 @@ public partial class MainWindow : Window
                     _tracks[_currentIndex].Source == TrackSource.CompactDisc;
 
         ResetCdPlaybackWatch();
-        // A finished disc keeps claiming to play, so the UI has to remember otherwise.
+        // Completion outlives the disposed local session and its zero position.
+        _localPlaybackComplete = !wasCd;
         if (wasCd) _cdEnded = true;
 
         if (_currentIndex >= 0 && _currentIndex < _tracks.Count) _tracks[_currentIndex].IsPlaying = false;
@@ -1673,7 +1826,7 @@ public partial class MainWindow : Window
         var playing = _currentIndex >= 0 && _currentIndex < _tracks.Count &&
                       (_tracks[_currentIndex].Source == TrackSource.File
                           ? _audioPlayer.IsPlaying
-                          : !_cdEnded && (cdPlaying ?? _cdPlayer.IsPlaying));
+                          : !_cdEnded && (cdPlaying ?? _cdStatus.IsPlaying));
         PlayPauseButton.Content = playing ? "Ⅱ" : "▶";
         PlayPauseButton.ToolTip = playing ? "Pause" : "Play";
         UpdateSpeakerBounce(playing);
@@ -1766,18 +1919,25 @@ public partial class MainWindow : Window
 
         try
         {
-            var drives = await Task.Run(CdDriveService.GetCdDrives);
+            var snapshot = await Task.Run(CdDriveService.GetCdDriveSnapshot);
+            var drives = snapshot.Drives;
             if (PlaybackInteractionBlocked ||
                 observedGeneration != _operationGeneration) return;
 
+            if (!snapshot.IsReliable) return;
             RefreshCdDrives(drives);
             var mediaDrives = drives
                 .Where(drive => drive.IsMediaReady)
                 .Select(drive => drive.Root)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            if (_isCdLoaded && _loadedCdRoot is not null && !mediaDrives.Contains(_loadedCdRoot))
-                HandleDetectedDiscRemoval();
+            if (_isCdLoaded && _loadedCdRoot is not null && snapshot.ConfirmsRemoval(_loadedCdRoot))
+            {
+                if (!TryBeginLibraryOperation(out var removalOperation)) return;
+                try { await HandleDetectedDiscRemovalAsync(); }
+                finally { EndLibraryOperation(removalOperation); }
+                if (_isClosing) return;
+            }
 
             foreach (var removedRoot in _autoLoadRetries.Keys.Where(root => !mediaDrives.Contains(root)).ToArray())
                 _autoLoadRetries.Remove(removedRoot);
@@ -1825,10 +1985,12 @@ public partial class MainWindow : Window
         }
     }
 
-    private void HandleDetectedDiscRemoval()
+    private async Task HandleDetectedDiscRemovalAsync()
     {
-        StopPlayback();
-        _cdPlayer.Close();
+        await StopPlaybackAsync();
+        if (_isClosing) return;
+        await _cdPlayer.CloseAsync();
+        if (_isClosing) return;
         _isCdLoaded = false;
         _loadedCdRoot = null;
         _loadedDiscSignature = null;
@@ -1963,19 +2125,19 @@ public partial class MainWindow : Window
     /// the disc is already loaded and playable, and a machine with no route must cost nothing
     /// but the requests' own timeouts.
     /// </summary>
-    private void QueueAlbumLookup(CdToc toc)
+    private void QueueAlbumLookup(CdToc toc, AlbumMetadata? seed)
     {
         var generation = ++_lookupGeneration;
-        _ = LookupAlbumAsync(toc, generation);
+        _ = LookupAlbumAsync(toc, seed, _tracks.Select(track => track.Number).ToArray(), generation);
     }
 
-    private async Task LookupAlbumAsync(CdToc toc, long generation)
+    private async Task LookupAlbumAsync(CdToc toc, AlbumMetadata? seed, int[] numbers, long generation)
     {
         // Started with a discard, so nothing above ever observes a fault. Anything escaping
         // would be an unobserved task exception: invisible, with the disc silently unnamed.
         try
         {
-            await ApplyAlbumLookupAsync(toc, generation);
+            await ApplyAlbumLookupAsync(toc, seed, numbers, generation);
         }
         catch (Exception ex)
         {
@@ -1983,9 +2145,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task ApplyAlbumLookupAsync(CdToc toc, long generation)
+    private async Task ApplyAlbumLookupAsync(CdToc toc, AlbumMetadata? seed, int[] numbers, long generation)
     {
-        var result = await CdMetadataLookup.LookupAsync(toc);
+        var result = await CdMetadataLookup.LookupAsync(toc, seed, numbers);
 
         // The disc may have been swapped, ejected or removed while the request was out.
         if (result is null || _isClosing || generation != _lookupGeneration) return;
@@ -1998,13 +2160,13 @@ public partial class MainWindow : Window
         {
             if (track.Source != TrackSource.CompactDisc) continue;
             if (!album.Tracks.TryGetValue(track.Number, out var found)) continue;
-            track.Title = found.Title;
+            if (!string.IsNullOrWhiteSpace(found.Title)) track.Title = found.Title;
             // The row's album moves with its title, or it keeps the CD-Text value (or none)
             // while the library header shows the name that was found online.
             if (album.Album is not null) track.Album = album.Album;
             if (found.Artist is not null) track.Artist = found.Artist;
             else if (album.Artist is not null) track.Artist = album.Artist;
-            named++;
+            if (!string.IsNullOrWhiteSpace(found.Title)) named++;
         }
 
         if (album.Album is not null) LibraryTitle.Text = album.Album;
@@ -2026,25 +2188,7 @@ public partial class MainWindow : Window
 
     private void QueueProcessSessionVolume(double volume, bool expectCdMode)
     {
-        var generation = ++_volumeGeneration;
-        _ = ApplyProcessSessionVolumeAsync(volume, expectCdMode, generation);
-    }
-
-    private async Task ApplyProcessSessionVolumeAsync(double volume, bool expectCdMode, long generation)
-    {
-        for (var attempt = 0; attempt < 12; attempt++)
-        {
-            if (_isClosing || generation != _volumeGeneration || _isCdVolumeMode != expectCdMode) return;
-            // Keep applying through the whole creation window. An older WaveOut/MCI
-            // session can match first, before the new CD render session exists.
-            //
-            // Off the UI thread: each pass builds an MMDeviceEnumerator and walks the entire
-            // session graph over COM. There is no ConfigureAwait here, so every iteration
-            // resumes on the Dispatcher - running it inline puts twelve full enumerations on
-            // the UI thread, restarted on every tick of a volume-slider drag.
-            await Task.Run(() => ProcessAudioSessionService.SetCurrentProcessVolume(volume));
-            if (attempt < 11) await Task.Delay(125);
-        }
+        if (!_isClosing && _isCdVolumeMode == expectCdMode) _volumeWriter.Request(volume);
     }
 
     private static string FormatTime(TimeSpan time) => TrackInfo.FormatDuration(time);
@@ -2074,8 +2218,9 @@ public partial class MainWindow : Window
     private void Window_Closing(object? sender, CancelEventArgs e)
     {
         _isClosing = true;
+        _cdTransportGeneration++;
         _operationGeneration++;
-        _volumeGeneration++;
+        _volumeWriter.Dispose();
         _lookupGeneration++;
         _timer.Stop();
         _cdMonitorTimer.Stop();

@@ -7,7 +7,7 @@ current release is version 1.0.8.
 
 - Plays physical audio CDs through the Windows CD audio device
 - Reads disc title, artist, track titles, and track artists from CD-Text when the drive and disc expose it
-- Looks up missing disc and track titles through MusicBrainz and GnuDB without ever holding up playback
+- Fills missing disc and track metadata through MusicBrainz and GnuDB while preserving CD-Text and higher-priority provider fields
 - Lets you choose between multiple installed optical drives
 - Detects audio CDs at startup and automatically loads newly inserted discs
 - Detects disc removal and returns the player to its ready state
@@ -90,7 +90,10 @@ without elevation.
 ## Notes
 
 - FLAC playback uses Windows Media Foundation through NAudio. Current Windows 10 and Windows 11 installations include the required FLAC decoder.
-- Audio-output changes are driven by Windows endpoint notifications and debounced because Bluetooth devices commonly raise several state/default-device events while connecting. Local-file recovery retains the exact playback position, retries for a bounded period, and remains ready for a later endpoint notification without polling indefinitely. CD audio stays on Windows' own stream-routing path.
+- Audio-output changes are driven by Windows endpoint notifications and debounced because Bluetooth devices commonly raise several state/default-device events while connecting. Local-file recovery preserves its resume position and only completes while the restarted output remains the available default. Playback retries are bounded; if notification registration is unavailable, a slower five-second registration probe remains active. CD audio stays on Windows' own stream-routing path.
+- CD status, pause, stop, close, seek, and playback requests run asynchronously from the window. Each queued MCI request has a 15-second deadline. A timeout retires the service and discards pending transport commands; an outstanding native call cannot be forcibly interrupted, but a late seek cannot subsequently issue play. Reloading the disc opens a fresh service.
+- CD start failures leave a stopped state, and pausing at a physical track boundary preserves the pause until the user resumes. Completed local files retain their final progress display. Replacing the library clears the previous Now Playing presentation.
+- Session-volume changes use one serialized writer that coalesces newer requests. Failed drive-enumeration snapshots do not clear an existing library. Fuzzy metadata lookup rejects ambiguous discs within a multidisc release.
 - CD-Text is read directly with `IOCTL_CDROM_READ_TOC_EX`. Some discs contain no CD-Text, and some USB optical drives do not pass CD-Text data through to Windows; Aurora falls back to numbered tracks in either case.
 - A lead-in read asks for a 4-byte header first and then for exactly the length that header declares. The driver accepts far less than the header's 2-byte length field allows — 0x8002 on a PX-891SAF PLUS — and does not document the limit, so a fixed large buffer is rejected outright with `ERROR_INVALID_PARAMETER`. Because every failure produces an empty result, that rejection is indistinguishable from a disc with nothing on it, which is exactly how it went unnoticed.
 - Aurora distinguishes a disc that carries no CD-Text from a drive that refused to answer, and says so. Only the first is a statement about the disc.
@@ -105,6 +108,8 @@ without elevation.
 - CD playback requires a physical optical drive and a music CD.
 
 ## Verified on this build
+
+The automated suite includes injected drive/audio failures and WPF state-transition tests for command timeouts, late seek completion, stale status replies, pause at track boundaries, failed starts, local completion, output recovery, registration retry, volume ordering, capture lifecycle, and metadata merging. These tests do not require an optical drive or live audio output. The physical-device observations below predate these audit fixes and should be repeated before release.
 
 The release was functionally tested on a PLEXTOR PX-891SAF PLUS with an 18-track audio CD. The tests exercised real position advancement, pause/resume, seek, track selection, live CD-session volume readback, stop, physical eject/close, removal detection, automatic reinsertion and track-list reload. WAV, MP3 and FLAC files were each decoded and exercised through play, pause, resume, seek, volume and stop. The WPF window was also checked for control clipping, distinct transport/window controls, readable drive-picker items and automatic CD loading.
 

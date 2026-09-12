@@ -1,31 +1,66 @@
 namespace AuroraCDPlayer.Services;
 
-/// <summary>An album named by an online provider, tagged with the badge label of the source.</summary>
 public sealed record MetadataResult(AlbumMetadata Album, string Source);
 
-/// <summary>
-/// Tries the metadata providers in order and returns the first that names the disc, so a disc
-/// MusicBrainz has never seen can still be named from freedb. Providers self-gate when offline
-/// and swallow their own failures into a null, so the chain needs no error handling of its own.
-/// </summary>
+/// <summary>Fills missing fields in priority order, preserving the disc's own text.</summary>
 public static class CdMetadataLookup
 {
-    // Ordered by preference. Appending a provider here is the whole cost of adding one.
     private static readonly (string Label, Func<CdToc, Task<AlbumMetadata?>> Lookup)[] Providers =
     {
-        ("MUSICBRAINZ", MusicBrainzService.LookupAsync),        // exact disc id
-        ("MUSICBRAINZ", MusicBrainzService.LookupFuzzyAsync),   // tolerant TOC match
-        ("GNUDB",       GnuDbService.LookupAsync),              // freedb / CDDB
+        ("MUSICBRAINZ", MusicBrainzService.LookupAsync),
+        ("MUSICBRAINZ", MusicBrainzService.LookupFuzzyAsync),
+        ("GNUDB", GnuDbService.LookupAsync),
     };
 
-    public static async Task<MetadataResult?> LookupAsync(CdToc toc)
-    {
-        foreach (var (label, lookup) in Providers)
-        {
-            var album = await lookup(toc).ConfigureAwait(false);
-            if (album is not null) return new MetadataResult(album, label);
-        }
+    public static Task<MetadataResult?> LookupAsync(CdToc toc) =>
+        LookupAsync(toc, null, Enumerable.Range(toc.FirstTrack, toc.TrackOffsets.Count).ToArray(), Providers);
 
-        return null;
+    public static Task<MetadataResult?> LookupAsync(CdToc toc, AlbumMetadata? seed, IReadOnlyList<int> tracks) =>
+        LookupAsync(toc, seed, tracks, Providers);
+
+    internal static async Task<MetadataResult?> LookupAsync(CdToc toc, AlbumMetadata? seed,
+        IReadOnlyList<int> expectedTracks,
+        IEnumerable<(string Label, Func<CdToc, Task<AlbumMetadata?>> Lookup)> providers)
+    {
+        var merged = seed ?? new AlbumMetadata(null, null, new Dictionary<int, AlbumTrack>());
+        var sources = new List<string>();
+        foreach (var (label, lookup) in providers)
+        {
+            if (IsComplete(merged, expectedTracks)) break;
+            var album = await lookup(toc).ConfigureAwait(false);
+            if (album is null) continue;
+            var next = Merge(merged, album, expectedTracks);
+            if (next != merged && !sources.Contains(label)) sources.Add(label);
+            merged = next;
+        }
+        return sources.Count == 0 ? null : new MetadataResult(merged, string.Join(" + ", sources));
+    }
+
+    internal static bool IsComplete(AlbumMetadata album, IReadOnlyList<int> tracks) =>
+        !string.IsNullOrWhiteSpace(album.Album) && !string.IsNullOrWhiteSpace(album.Artist) &&
+        tracks.All(number => album.Tracks.TryGetValue(number, out var track) &&
+            !string.IsNullOrWhiteSpace(track.Title) &&
+            (!string.IsNullOrWhiteSpace(track.Artist) || !string.IsNullOrWhiteSpace(album.Artist)));
+
+    internal static AlbumMetadata Merge(AlbumMetadata preferred, AlbumMetadata fallback, IReadOnlyList<int> numbers)
+    {
+        static string? Fill(string? value, string? other) => string.IsNullOrWhiteSpace(value) ? other : value;
+        var tracks = new Dictionary<int, AlbumTrack>(preferred.Tracks);
+        var changed = false;
+        foreach (var number in numbers)
+        {
+            preferred.Tracks.TryGetValue(number, out var first);
+            fallback.Tracks.TryGetValue(number, out var second);
+            if (second is null) continue;
+            var next = new AlbumTrack(Fill(first?.Title, second.Title) ?? string.Empty,
+                Fill(first?.Artist ?? preferred.Artist, second.Artist ?? fallback.Artist));
+            if (next == first) continue;
+            tracks[number] = next;
+            changed = true;
+        }
+        var title = Fill(preferred.Album, fallback.Album);
+        var artist = Fill(preferred.Artist, fallback.Artist);
+        return changed || title != preferred.Album || artist != preferred.Artist
+            ? new AlbumMetadata(title, artist, tracks) : preferred;
     }
 }

@@ -57,10 +57,16 @@ public sealed class CdDriveService : IDisposable
     private TimeSpan _pausedPosition;
     private int _trackCount;
     private int? _stopBeforeTrack;
-    private bool _disposed;
+    private volatile bool _disposed;
+    private readonly TimeSpan _commandTimeout;
+    private readonly Func<string, (int Error, string Response)>? _command;
 
-    public CdDriveService()
+    public CdDriveService() : this(TimeSpan.FromSeconds(15)) { }
+
+    internal CdDriveService(TimeSpan commandTimeout, Func<string, (int Error, string Response)>? command = null)
     {
+        _commandTimeout = commandTimeout;
+        _command = command;
         _mciThread = new Thread(MciThreadLoop)
         {
             IsBackground = true,
@@ -71,13 +77,17 @@ public sealed class CdDriveService : IDisposable
     }
 
     public bool IsPlaying => InvokeMci(IsPlayingCore);
+    public Task<bool> IsPlayingAsync() => InvokeMciAsync(IsPlayingCore);
     public bool IsPaused => InvokeMci(() => _isPaused);
 
     private bool IsPlayingCore() =>
         !_isPaused && _opened && Query("status", "mode").Equals("playing", StringComparison.OrdinalIgnoreCase);
 
-    public static IReadOnlyList<CdDriveOption> GetCdDrives()
+    public static IReadOnlyList<CdDriveOption> GetCdDrives() => GetCdDriveSnapshot().Drives;
+
+    public static CdDriveSnapshot GetCdDriveSnapshot()
     {
+        var reliable = false;
         var options = new Dictionary<string, CdDriveOption>(StringComparer.OrdinalIgnoreCase);
         try
         {
@@ -86,6 +96,7 @@ public sealed class CdDriveService : IDisposable
                 var root = NormalizeDriveRoot(drive.Name);
                 options[root] = new CdDriveOption(root, drive.Name.TrimEnd('\\'), IsReady(drive));
             }
+            reliable = true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
@@ -117,6 +128,7 @@ public sealed class CdDriveService : IDisposable
                     options[root] = new CdDriveOption(root, displayName, mediaLoaded);
                 }
             }
+            reliable = true;
         }
         catch (ManagementException)
         {
@@ -135,16 +147,14 @@ public sealed class CdDriveService : IDisposable
             // Drive-letter fallback remains available if WMI is unavailable.
         }
 
-        return options.Values.OrderBy(option => option.Root).ToArray();
+        return new CdDriveSnapshot(options.Values.OrderBy(option => option.Root).ToArray(), reliable);
     }
 
     private static string NormalizeDriveRoot(string drive) => $"{drive.Trim().TrimEnd('\\')}\\";
 
-    private static bool IsReady(DriveInfo drive)
-    {
-        try { return drive.IsReady; }
-        catch { return false; }
-    }
+    private static bool IsReady(DriveInfo drive) => drive.IsReady;
+
+    public Task<CdDiscInfo> LoadDiscAsync(string driveRoot) => InvokeMciAsync(() => LoadDiscCore(driveRoot));
 
     public CdDiscInfo LoadDisc(string driveRoot)
         => InvokeMci(() => LoadDiscCore(driveRoot));
@@ -196,7 +206,13 @@ public sealed class CdDriveService : IDisposable
                 tracks,
                 count,
                 cdText.Availability,
-                ReadToc(driveRoot));
+                ReadToc(driveRoot))
+            {
+                Metadata = new AlbumMetadata(cdText.DiscTitle, cdText.DiscArtist,
+                    tracks.ToDictionary(track => track.Number, track => new AlbumTrack(
+                        cdText.Titles.GetValueOrDefault(track.Number) ?? string.Empty,
+                        cdText.Artists.GetValueOrDefault(track.Number) ?? cdText.DiscArtist)))
+            };
         }
         catch
         {
@@ -216,9 +232,18 @@ public sealed class CdDriveService : IDisposable
         return InvokeMciAsync(() =>
         {
             EnsureOpen();
-            _isPaused = false;
-            _stopBeforeTrack = stopBeforeTrack <= _trackCount ? stopBeforeTrack : null;
-            PlayFromCore(trackNumber, offset ?? TimeSpan.Zero);
+            try
+            {
+                _stopBeforeTrack = stopBeforeTrack <= _trackCount ? stopBeforeTrack : null;
+                PlayFromCore(trackNumber, offset ?? TimeSpan.Zero);
+                _isPaused = false;
+            }
+            catch
+            {
+                StopCore();
+                _stopBeforeTrack = null;
+                throw;
+            }
         });
     }
 
@@ -240,7 +265,14 @@ public sealed class CdDriveService : IDisposable
             : $"play {_alias} to {_stopBeforeTrack}:00:00:00");
     }
 
-    public void Pause() => InvokeMci(() =>
+    public void Pause() => InvokeMci(PauseCore);
+    public Task<CdPlaybackStatus> PauseAsync() => InvokeMciAsync(() =>
+    {
+        PauseCore();
+        return GetPlaybackStatusCore();
+    });
+
+    private void PauseCore()
     {
         if (!_opened || _isPaused || !Query("status", "mode").Equals("playing", StringComparison.OrdinalIgnoreCase)) return;
 
@@ -250,13 +282,15 @@ public sealed class CdDriveService : IDisposable
         _pausedTrack = position.Track;
         _pausedPosition = position.Position;
         _isPaused = true;
-    });
+    }
 
-    public void Stop() => InvokeMci(() =>
+    public void Stop() => InvokeMci(StopCore);
+    public Task StopAsync() => InvokeMciAsync(StopCore);
+    private void StopCore()
     {
         _isPaused = false;
-        if (_opened) mciSendString($"stop {_alias}", null, 0, IntPtr.Zero);
-    });
+        if (_opened) ExecuteCommand($"stop {_alias}", null, 0);
+    }
 
     public Task EjectAsync() => InvokeMciAsync(() =>
     {
@@ -264,7 +298,7 @@ public sealed class CdDriveService : IDisposable
     });
 
     /// <summary>Moves the resume point of a paused disc without restarting playback.</summary>
-    public void SeekWhilePaused(int trackNumber, TimeSpan position) => InvokeMci(() =>
+    public Task SeekWhilePausedAsync(int trackNumber, TimeSpan position) => InvokeMciAsync(() =>
     {
         if (!_opened || !_isPaused) return;
         _pausedTrack = trackNumber;
@@ -277,11 +311,19 @@ public sealed class CdDriveService : IDisposable
     /// Reads position and transport state in a single hop. Callers polling on the UI
     /// thread would otherwise block on this service's thread once per property.
     /// </summary>
-    public CdPlaybackStatus GetPlaybackStatus() => InvokeMci(() =>
+    public CdPlaybackStatus GetPlaybackStatus() => InvokeMci(GetPlaybackStatusCore);
+    public Task<CdPlaybackStatus> GetPlaybackStatusAsync() => InvokeMciAsync(GetPlaybackStatusCore);
+    private CdPlaybackStatus GetPlaybackStatusCore()
     {
+        if (!_opened) return CdPlaybackStatus.Stopped;
         var position = GetPositionCore();
-        return new CdPlaybackStatus(position.Track, position.Position, IsPlayingCore(), _isPaused);
-    });
+        if (_isPaused) return new CdPlaybackStatus(position.Track, position.Position, false, true);
+        var mode = Query("status", "mode");
+        if (position.Track <= 0 || string.IsNullOrWhiteSpace(mode))
+            throw new InvalidOperationException("The drive did not return a valid playback status. Reload the disc to try again.");
+        return new CdPlaybackStatus(position.Track, position.Position,
+            mode.Equals("playing", StringComparison.OrdinalIgnoreCase), false);
+    }
 
     private (int Track, TimeSpan Position) GetPositionCore()
     {
@@ -298,6 +340,8 @@ public sealed class CdDriveService : IDisposable
         return (track, position);
     }
 
+    public Task CloseAsync() => InvokeMciAsync(CloseCore);
+
     public void Close()
     {
         if (_disposed) return;
@@ -307,7 +351,7 @@ public sealed class CdDriveService : IDisposable
     private void CloseCore()
     {
         if (!_opened) return;
-        mciSendString($"close {_alias}", null, 0, IntPtr.Zero);
+        ExecuteCommand($"close {_alias}", null, 0);
         _opened = false;
         _isPaused = false;
         _trackCount = 0;
@@ -328,13 +372,22 @@ public sealed class CdDriveService : IDisposable
     {
         if (!_opened) return string.Empty;
         var buffer = new StringBuilder(256);
-        var result = mciSendString($"{command} {_alias} {argument}", buffer, buffer.Capacity, IntPtr.Zero);
+        var result = ExecuteCommand($"{command} {_alias} {argument}", buffer, buffer.Capacity);
         return result == 0 ? buffer.ToString().Trim() : string.Empty;
     }
 
-    private static void Send(string command)
+    private int ExecuteCommand(string command, StringBuilder? buffer, int capacity)
     {
-        var result = mciSendString(command, null, 0, IntPtr.Zero);
+        if (_command is null) return mciSendString(command, buffer, capacity, IntPtr.Zero);
+        var result = _command(command);
+        buffer?.Append(result.Response);
+        return result.Error;
+    }
+
+    private void Send(string command)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var result = ExecuteCommand(command, null, 0);
         if (result == 0) return;
 
         var error = new StringBuilder(256);
@@ -603,6 +656,8 @@ public sealed class CdDriveService : IDisposable
             {
                 try
                 {
+                    if (_disposed && !item.IsCleanup)
+                        throw new ObjectDisposedException(nameof(CdDriveService));
                     // Try* rather than Set*: a double-completion must not fault the pump
                     // thread itself and strand every item still queued behind this one.
                     item.Completion.TrySetResult(item.Action());
@@ -662,7 +717,7 @@ public sealed class CdDriveService : IDisposable
             _mciQueue.Add(item);
         }
 
-        return (T)item.Completion.Task.GetAwaiter().GetResult()!;
+        return AwaitCommandAsync<T>(item).GetAwaiter().GetResult();
     }
 
     private void InvokeMci(Action action) => InvokeMci<object?>(() =>
@@ -681,7 +736,7 @@ public sealed class CdDriveService : IDisposable
         return null;
     });
 
-    private async Task<T> InvokeMciAsync<T>(Func<T> action)
+    internal async Task<T> InvokeMciAsync<T>(Func<T> action)
     {
         if (Thread.CurrentThread == _mciThread) return action();
 
@@ -695,7 +750,35 @@ public sealed class CdDriveService : IDisposable
             _mciQueue.Add(item);
         }
 
-        return (T)(await item.Completion.Task.ConfigureAwait(false))!;
+        return await AwaitCommandAsync<T>(item).ConfigureAwait(false);
+    }
+
+    private async Task<T> AwaitCommandAsync<T>(MciWorkItem item)
+    {
+        try
+        {
+            return (T)(await item.Completion.Task.WaitAsync(_commandTimeout).ConfigureAwait(false))!;
+        }
+        catch (TimeoutException)
+        {
+            // Invalidate before returning. A late seek must never issue its following play.
+            Retire();
+            throw new TimeoutException("The CD drive did not respond. Reload the disc to try again.");
+        }
+    }
+
+    private void Retire()
+    {
+        lock (_disposeGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            FaultAbandonedWork();
+            _mciQueue.Add(new MciWorkItem(() => { CloseCore(); return null; },
+                new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously), IsCleanup: true));
+            _mciQueue.CompleteAdding();
+        }
+        _ = Task.Run(() => { _mciThread.Join(); _mciQueue.Dispose(); });
     }
 
     public void Dispose()
@@ -719,7 +802,7 @@ public sealed class CdDriveService : IDisposable
                     CloseCore();
                     return null;
                 },
-                new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously));
+                new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously), IsCleanup: true);
             _mciQueue.Add(closeItem);
             _disposed = true;
             _mciQueue.CompleteAdding();
@@ -778,7 +861,8 @@ public sealed class CdDriveService : IDisposable
 
     private sealed record MciWorkItem(
         Func<object?> Action,
-        TaskCompletionSource<object?> Completion);
+        TaskCompletionSource<object?> Completion,
+        bool IsCleanup = false);
 
     [DllImport("winmm.dll", CharSet = CharSet.Auto)]
     private static extern int mciSendString(string command, StringBuilder? returnValue, int returnLength, IntPtr callback);
@@ -816,6 +900,7 @@ public sealed record CdDiscInfo(
     CdTextAvailability CdText,
     CdToc? Toc)
 {
+    public AlbumMetadata? Metadata { get; init; }
     public bool HasCdText => CdText == CdTextAvailability.Present;
 
     /// <summary>
@@ -871,7 +956,16 @@ public sealed record CdPlaybackStatus(
     int Track,
     TimeSpan Position,
     bool IsPlaying,
-    bool IsPaused);
+    bool IsPaused)
+{
+    public static CdPlaybackStatus Stopped { get; } = new(0, TimeSpan.Zero, false, false);
+}
+
+public sealed record CdDriveSnapshot(IReadOnlyList<CdDriveOption> Drives, bool IsReliable)
+{
+    public bool ConfirmsRemoval(string root) => IsReliable && !Drives.Any(drive =>
+        drive.IsMediaReady && string.Equals(drive.Root, root, StringComparison.OrdinalIgnoreCase));
+}
 
 public sealed record CdDriveOption(string Root, string DisplayName, bool IsMediaReady)
 {

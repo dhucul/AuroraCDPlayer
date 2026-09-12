@@ -209,20 +209,19 @@ public static class MusicBrainzService
                 break;
             }
 
-            // A fuzzy TOC match returns releases whose disc list never carries this disc id,
-            // so pick the medium whose track count matches the disc in the drive instead.
+            // A title match identifies a release, not a particular disc in that release.
             if (tracks.Count == 0 && discId.Length == 0)
             {
-                foreach (var medium in media.EnumerateArray())
-                {
-                    if (MediumTrackCount(medium) != expectedTrackCount) continue;
-                    ReadTracks(medium, tracks);
-                    break;
-                }
+                var candidates = media.EnumerateArray()
+                    .Where(medium => MediumTrackCount(medium) == expectedTrackCount).ToArray();
+                if (candidates.Length != 1) return null;
+                ReadTracks(candidates[0], tracks);
             }
 
-            // Single-disc releases sometimes omit the disc list; fall back to the only medium.
-            if (tracks.Count == 0 && media.GetArrayLength() == 1)
+            // Only an omitted disc list permits this fallback; an explicit mismatch does not.
+            if (tracks.Count == 0 && discId.Length > 0 && media.GetArrayLength() == 1 &&
+                !media[0].TryGetProperty("discs", out _) &&
+                MediumTrackCount(media[0]) == expectedTrackCount)
                 ReadTracks(media[0], tracks);
         }
 
