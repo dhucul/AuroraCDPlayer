@@ -14,12 +14,12 @@ public static class GnuDbService
     private const string BaseUrl = "https://gnudb.gnudb.org/~cddb/cddb.cgi";
 
     // The CDDB "hello" the server insists on: user, host, application, version.
-    private const string Hello = "aurora+localhost+AuroraCDPlayer+1.0.9";
+    private const string Hello = "aurora+localhost+AuroraCDPlayer+1.0.10";
 
     // proto=6 asks for UTF-8 responses; lower levels answer in Latin-1.
     private const string Protocol = "6";
 
-    private const string UserAgent = "AuroraCDPlayer/1.0.9 ( https://github.com/dhucul/AuroraCDPlayer )";
+    private const string UserAgent = "AuroraCDPlayer/1.0.10 ( https://github.com/dhucul/AuroraCDPlayer )";
 
     /// <summary>The 2-second pre-gap CDDB frame offsets are measured from, as for MusicBrainz.</summary>
     private const int LbaToFrameOffset = 150;

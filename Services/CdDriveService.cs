@@ -15,6 +15,8 @@ public sealed class CdDriveService : IDisposable
     private const uint FileShareWrite = 0x00000002;
     private const uint OpenExisting = 3;
     private const uint IoctlCdromReadTocEx = 0x00024054;
+    private const int MciHardwareError = 262;
+    private const int FramesIn80Minutes = 80 * 60 * 75;
     private const int CdTextPackSize = 18;
 
     /// <summary>Red Book's ceiling, and the bound on the CD-Text track counter.</summary>
@@ -57,6 +59,8 @@ public sealed class CdDriveService : IDisposable
     private TimeSpan _pausedPosition;
     private int _trackCount;
     private int? _stopBeforeTrack;
+    private CdToc? _longAudioDiscToc;
+    private DigitalCdPlayback? _digitalPlayback;
     private volatile bool _disposed;
     private readonly TimeSpan _commandTimeout;
     private readonly Func<string, (int Error, string Response)>? _command;
@@ -81,7 +85,8 @@ public sealed class CdDriveService : IDisposable
     public bool IsPaused => InvokeMci(() => _isPaused);
 
     private bool IsPlayingCore() =>
-        !_isPaused && _opened && Query("status", "mode").Equals("playing", StringComparison.OrdinalIgnoreCase);
+        !_isPaused && _opened && (_digitalPlayback?.GetStatus().IsPlaying ??
+            Query("status", "mode").Equals("playing", StringComparison.OrdinalIgnoreCase));
 
     public static IReadOnlyList<CdDriveOption> GetCdDrives() => GetCdDriveSnapshot().Drives;
 
@@ -177,9 +182,11 @@ public sealed class CdDriveService : IDisposable
 
             var cdText = ReadCdText(driveRoot);
             var tracks = new List<TrackInfo>(count);
+            var allAudio = true;
             for (var trackNumber = 1; trackNumber <= count; trackNumber++)
             {
                 var trackType = Query("status", $"type track {trackNumber}");
+                allAudio &= trackType.Equals("audio", StringComparison.OrdinalIgnoreCase);
                 if (trackType.Equals("other", StringComparison.OrdinalIgnoreCase)) continue;
 
                 var duration = ParseTrackDuration(Query("status", $"length track {trackNumber}"));
@@ -200,13 +207,17 @@ public sealed class CdDriveService : IDisposable
             if (tracks.Count == 0)
                 throw new InvalidOperationException("The disc contains no playable audio tracks.");
 
+            var toc = ReadToc(driveRoot);
+            if (allAudio && toc is { FirstTrack: 1, LeadOutOffset: > FramesIn80Minutes } && toc.LastTrack == count)
+                _longAudioDiscToc = toc;
+
             return new CdDiscInfo(
                 cdText.DiscTitle ?? "Unknown disc",
                 cdText.DiscArtist ?? "Audio CD",
                 tracks,
                 count,
                 cdText.Availability,
-                ReadToc(driveRoot))
+                toc)
             {
                 Metadata = new AlbumMetadata(cdText.DiscTitle, cdText.DiscArtist,
                     tracks.ToDictionary(track => track.Number, track => new AlbumTrack(
@@ -249,6 +260,7 @@ public sealed class CdDriveService : IDisposable
 
     private void PlayFromCore(int trackNumber, TimeSpan offset)
     {
+        StopDigitalPlayback();
         var start = ToTmsf(trackNumber, offset);
         // Cue the drive to the start point and let it spin up and lock on before any audio
         // is asked for. MCI commands normally return as soon as the driver accepts them;
@@ -260,9 +272,31 @@ public sealed class CdDriveService : IDisposable
         if (SeekSettleMs > 0) Thread.Sleep(SeekSettleMs);
         // A drive overshoots the end point by a few frames, so a bounded play parks just
         // inside the following track rather than at the tail of this one.
-        Send(_stopBeforeTrack is null
+        var command = _stopBeforeTrack is null
             ? $"play {_alias}"
-            : $"play {_alias} to {_stopBeforeTrack}:00:00:00");
+            : $"play {_alias} to {_stopBeforeTrack}:00:00:00";
+        var result = SendCommand(command);
+        if (result == 0) return;
+
+        if ((result & 0xFFFF) != MciHardwareError || _longAudioDiscToc is not { } toc ||
+            trackNumber < toc.FirstTrack || trackNumber > toc.LastTrack || _stopBeforeTrack <= trackNumber)
+            throw CreateMciError(result);
+
+        // Some drives reject MCI play endpoints past 80 minutes even though raw audio
+        // sectors remain readable. Stream those discs directly when MCI rejects play.
+        ExecuteCommand($"stop {_alias}", null, 0);
+        var playback = new DigitalCdPlayback(_driveRoot!, toc, trackNumber, offset, _stopBeforeTrack);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            playback.Start();
+            _digitalPlayback = playback;
+        }
+        catch
+        {
+            playback.Dispose();
+            throw;
+        }
     }
 
     public void Pause() => InvokeMci(PauseCore);
@@ -274,11 +308,12 @@ public sealed class CdDriveService : IDisposable
 
     private void PauseCore()
     {
-        if (!_opened || _isPaused || !Query("status", "mode").Equals("playing", StringComparison.OrdinalIgnoreCase)) return;
+        if (!IsPlayingCore()) return;
 
         var position = GetPositionCore();
         if (position.Track <= 0) return;
-        Send($"stop {_alias}");
+        if (_digitalPlayback is null) Send($"stop {_alias}");
+        else StopDigitalPlayback();
         _pausedTrack = position.Track;
         _pausedPosition = position.Position;
         _isPaused = true;
@@ -289,11 +324,20 @@ public sealed class CdDriveService : IDisposable
     private void StopCore()
     {
         _isPaused = false;
+        StopDigitalPlayback();
         if (_opened) ExecuteCommand($"stop {_alias}", null, 0);
+    }
+
+    private void StopDigitalPlayback()
+    {
+        var playback = _digitalPlayback;
+        _digitalPlayback = null;
+        playback?.Dispose();
     }
 
     public Task EjectAsync() => InvokeMciAsync(() =>
     {
+        StopDigitalPlayback();
         if (_opened) Send($"set {_alias} door open wait");
     });
 
@@ -316,6 +360,7 @@ public sealed class CdDriveService : IDisposable
     private CdPlaybackStatus GetPlaybackStatusCore()
     {
         if (!_opened) return CdPlaybackStatus.Stopped;
+        if (_digitalPlayback is { } playback) return playback.GetStatus();
         var position = GetPositionCore();
         if (_isPaused) return new CdPlaybackStatus(position.Track, position.Position, false, true);
         var mode = Query("status", "mode");
@@ -329,6 +374,11 @@ public sealed class CdDriveService : IDisposable
     {
         if (!_opened) return (0, TimeSpan.Zero);
         if (_isPaused) return (_pausedTrack, _pausedPosition);
+        if (_digitalPlayback is { } playback)
+        {
+            var status = playback.GetStatus();
+            return (status.Track, status.Position);
+        }
         var value = Query("status", "position");
         var parts = value.Split(':');
         if (parts.Length < 3) return (0, TimeSpan.Zero);
@@ -351,11 +401,13 @@ public sealed class CdDriveService : IDisposable
     private void CloseCore()
     {
         if (!_opened) return;
+        StopDigitalPlayback();
         ExecuteCommand($"close {_alias}", null, 0);
         _opened = false;
         _isPaused = false;
         _trackCount = 0;
         _stopBeforeTrack = null;
+        _longAudioDiscToc = null;
         _driveRoot = null;
     }
 
@@ -386,13 +438,21 @@ public sealed class CdDriveService : IDisposable
 
     private void Send(string command)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        var result = ExecuteCommand(command, null, 0);
-        if (result == 0) return;
+        var result = SendCommand(command);
+        if (result != 0) throw CreateMciError(result);
+    }
 
+    private int SendCommand(string command)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return ExecuteCommand(command, null, 0);
+    }
+
+    private static InvalidOperationException CreateMciError(int result)
+    {
         var error = new StringBuilder(256);
         mciGetErrorString(result, error, error.Capacity);
-        throw new InvalidOperationException(error.Length > 0 ? error.ToString() : $"CD command failed ({result}).");
+        return new InvalidOperationException(error.Length > 0 ? error.ToString() : $"CD command failed ({result}).");
     }
 
     private void EnsureOpen()
@@ -423,9 +483,7 @@ public sealed class CdDriveService : IDisposable
     /// </summary>
     private static byte[]? ReadTocDescriptor(string driveRoot, byte format)
     {
-        var devicePath = $@"\\.\{driveRoot.TrimEnd('\\')}";
-        using var handle = CreateFile(devicePath, GenericRead, FileShareRead | FileShareWrite,
-            IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+        using var handle = OpenReadDevice(driveRoot);
         if (handle.IsInvalid) return null;
 
         var input = new byte[] { format, 0, 0, 0 };
@@ -446,6 +504,10 @@ public sealed class CdDriveService : IDisposable
 
         return output.AsSpan(0, Math.Min(returned, total)).ToArray();
     }
+
+    internal static SafeFileHandle OpenReadDevice(string driveRoot) =>
+        CreateFile($@"\\.\{driveRoot.TrimEnd('\\')}", GenericRead, FileShareRead | FileShareWrite,
+            IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
 
     /// <summary>
     /// Reads the plain TOC for its frame offsets. Returns null if the drive refuses, which
@@ -877,7 +939,7 @@ public sealed class CdDriveService : IDisposable
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool DeviceIoControl(SafeFileHandle device, uint controlCode,
+    internal static extern bool DeviceIoControl(SafeFileHandle device, uint controlCode,
         byte[] input, int inputSize, byte[] output, int outputSize, out int bytesReturned, IntPtr overlapped);
 }
 
@@ -958,6 +1020,8 @@ public sealed record CdPlaybackStatus(
     bool IsPlaying,
     bool IsPaused)
 {
+    internal bool UsesDigitalPlayback { get; init; }
+    public bool HasEnded { get; init; }
     public static CdPlaybackStatus Stopped { get; } = new(0, TimeSpan.Zero, false, false);
 }
 

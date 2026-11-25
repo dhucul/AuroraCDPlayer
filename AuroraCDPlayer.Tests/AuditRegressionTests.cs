@@ -13,6 +13,33 @@ namespace AuroraCDPlayer.Tests;
 
 public sealed class AsyncServiceTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DigitalCdReportsReadFailureAfterQueuedAudioDrains(bool shortRead)
+    {
+        var output = new FakeOutput();
+        var reader = new FailingSectorReader(shortRead);
+        using var playback = new DigitalCdPlayback(new CdToc(1, 1, 75, [0]), 1, TimeSpan.Zero, null, output, reader);
+        playback.Start();
+        var buffer = new byte[16 * 2352];
+
+        Assert.Equal(buffer.Length, playback.Read(buffer, 0, buffer.Length));
+        Assert.Equal(0, playback.Read(buffer, 0, buffer.Length));
+        Assert.Equal(0, playback.Read(buffer, 0, buffer.Length));
+        Assert.Equal(2, reader.Reads);
+        var draining = playback.GetStatus();
+        Assert.True(draining.IsPlaying);
+        Assert.False(draining.HasEnded);
+
+        output.Stop();
+        var failure = Assert.Throws<IOException>(() => playback.GetStatus());
+        if (shortRead)
+            Assert.Contains("incomplete read", Assert.IsType<IOException>(failure.InnerException).Message);
+        else
+            Assert.Same(reader.Error, failure.InnerException);
+    }
+
     [Fact]
     public async Task TimedOutSeekCannotIssuePlayWhenTheDriveEventuallyReturns()
     {
@@ -237,6 +264,45 @@ public sealed class WindowTransitionTests(WpfHost host)
     });
 
     [Fact]
+    public Task DigitalCdCompletionDoesNotRequirePositionToStall() => host.Run(async () =>
+    {
+        using var fixture = new WindowFixture();
+        fixture.AddTrack(TrackSource.CompactDisc, 1);
+        fixture.SelectFirst();
+        var window = fixture.Window;
+        Access.Set(window, "_cdRequestedTrack", 1);
+        var completed = new CdPlaybackStatus(1, fixture.Tracks[0].Duration, false, false)
+        {
+            UsesDigitalPlayback = true,
+            HasEnded = true
+        };
+
+        await Access.CallTask(window, "ApplyCdPlaybackStatusAsync", completed, fixture.Tracks[0]);
+
+        Assert.True(Access.Get<bool>(window, "_cdEnded"));
+        Assert.False(fixture.Tracks[0].IsPlaying);
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task OnlyMciTreatsAFrozenPositionNearTheEndAsCompletion(bool digital) => host.Run(async () =>
+    {
+        using var fixture = new WindowFixture();
+        fixture.AddTrack(TrackSource.CompactDisc, 1);
+        fixture.SelectFirst();
+        var window = fixture.Window;
+        Access.Set(window, "_cdRequestedTrack", 1);
+        Access.Set(window, "_lastCdPosition", TimeSpan.FromSeconds(58));
+        var stalled = new CdPlaybackStatus(1, TimeSpan.FromSeconds(59), true, false) { UsesDigitalPlayback = digital };
+
+        for (var poll = 0; poll < 6; poll++)
+            await Access.CallTask(window, "ApplyCdPlaybackStatusAsync", stalled, fixture.Tracks[0]);
+
+        Assert.Equal(!digital, Access.Get<bool>(window, "_cdEnded"));
+    });
+
+    [Fact]
     public Task LocalCompletionSurvivesTheNextTimerTick() => host.Run(async () =>
     {
         using var fixture = new WindowFixture();
@@ -378,17 +444,34 @@ internal sealed class FakeCapture : IWaveIn
     public void Dispose() { }
 }
 
-internal sealed class FakeOutput : IWavePlayer
+internal sealed class FakeOutput : IWavePlayer, IWavePosition
 {
     public PlaybackState PlaybackState { get; private set; }
     public float Volume { get; set; }
     public WaveFormat OutputWaveFormat { get; private set; } = new();
     public event EventHandler<StoppedEventArgs>? PlaybackStopped;
     public void Init(IWaveProvider waveProvider) => OutputWaveFormat = waveProvider.WaveFormat;
+    public long GetPosition() => 0;
     public void Play() => PlaybackState = PlaybackState.Playing;
     public void Pause() => PlaybackState = PlaybackState.Paused;
     public void Stop() { PlaybackState = PlaybackState.Stopped; PlaybackStopped?.Invoke(this, new StoppedEventArgs()); }
     public void Dispose() => PlaybackState = PlaybackState.Stopped;
+}
+
+internal sealed class FailingSectorReader(bool shortRead) : DigitalCdPlayback.ISectorReader
+{
+    public int Reads { get; private set; }
+    public System.ComponentModel.Win32Exception Error { get; } = new("Optical read failed");
+
+    public int Read(int firstSector, int sectorCount, byte[] buffer)
+    {
+        Reads++;
+        if (Reads == 1) return sectorCount * 2352;
+        if (shortRead) return 0;
+        throw Error;
+    }
+
+    public void Dispose() { }
 }
 
 internal sealed class FakeEndpointMonitor : IAudioEndpointMonitor

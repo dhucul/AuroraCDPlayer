@@ -1136,12 +1136,11 @@ public partial class MainWindow : Window
             }
         }
 
-        // A bounded play overshoots by a few frames and parks just inside the following
-        // track, so the reported track passing the requested one ends the segment.
-        // A failed or stale MCI position query reports track 0 (or a lower track).
-        // A bounded segment only ends once the drive has crossed into a later one.
-        var segmentEnded = (_cdBounded && status.Track > _cdRequestedTrack) ||
-                           IsCdPlaybackFinished(status, current);
+        // Digital playback reports when its audio queue drains. MCI can park just
+        // inside the next track or keep reporting "playing" at the end of the disc.
+        var segmentEnded = status.UsesDigitalPlayback
+            ? status.HasEnded
+            : (_cdBounded && status.Track > _cdRequestedTrack) || IsCdPlaybackFinished(status, current);
 
         if (segmentEnded)
         {
