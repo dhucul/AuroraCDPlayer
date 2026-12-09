@@ -64,8 +64,8 @@ public sealed class AudioPlayerService : IDisposable
         try
         {
             output = _createOutput();
-            output.Volume = Volume;
             output.Init(reader);
+            output.Volume = Volume;
 
             session = new PlaybackSession(
                 Interlocked.Increment(ref _nextSessionId),
@@ -156,8 +156,33 @@ public sealed class AudioPlayerService : IDisposable
     {
         var extension = Path.GetExtension(filePath).ToLowerInvariant();
         return extension == ".flac"
-            ? new MediaFoundationReader(filePath)
+            ? new FlacReader(filePath)
             : new AudioFileReader(filePath);
+    }
+
+    private sealed class FlacReader : MediaFoundationReader
+    {
+        private readonly long _decodedLength;
+        public FlacReader(string path) : base(path)
+        {
+            if (base.Length > 0) return;
+            try
+            {
+                using var file = File.OpenRead(path);
+                Span<byte> header = stackalloc byte[42];
+                file.ReadExactly(header);
+                if (!header[..4].SequenceEqual("fLaC"u8) || (header[4] & 127) != 0 ||
+                    header[5] != 0 || header[6] != 0 || header[7] != 34 || file.Length <= 42) return;
+                var info = System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(header[18..]);
+                var rate = (long)(info >> 44);
+                var samples = (long)(info & 0xFFFFFFFFFUL);
+                if (rate == WaveFormat.SampleRate) _decodedLength = samples * WaveFormat.BlockAlign;
+            }
+            catch (IOException) { /* Duration is optional for streams without readable metadata. */ }
+            catch (UnauthorizedAccessException) { /* Playback can still use the open decoder. */ }
+        }
+
+        public override long Length => base.Length > 0 ? base.Length : _decodedLength;
     }
 
     private static TimeSpan ClampPosition(WaveStream reader, TimeSpan position) =>
@@ -301,7 +326,7 @@ public sealed class AudioPlayerService : IDisposable
     private static TimeSpan ReadPosition(WaveStream reader)
     {
         try { return reader.CurrentTime; }
-        catch (ObjectDisposedException) { return TimeSpan.Zero; }
+        catch (Exception) { return TimeSpan.Zero; } // Position is optional during terminal cleanup.
     }
 
     private static bool IsOutputDeviceError(Exception error)

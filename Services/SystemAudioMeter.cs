@@ -81,6 +81,7 @@ public sealed class SystemAudioMeter : IDisposable
         if (session is null || !ReferenceEquals(sender, session.Capture)) return;
         var format = session.Capture.WaveFormat;
 
+        if (e.Buffer is null || e.BytesRecorded <= 0 || e.BytesRecorded > e.Buffer.Length) return;
         double sumSquares = 0;
         var count = 0;
 
@@ -91,11 +92,12 @@ public sealed class SystemAudioMeter : IDisposable
             for (var i = 0; i + 4 <= e.BytesRecorded; i += 4)
             {
                 var sample = BitConverter.ToSingle(e.Buffer, i);
+                if (!float.IsFinite(sample)) continue;
                 sumSquares += (double)sample * sample;
                 count++;
             }
         }
-        else if (format.BitsPerSample == 16)
+        else if (format.Encoding == WaveFormatEncoding.Pcm && format.BitsPerSample == 16)
         {
             for (var i = 0; i + 2 <= e.BytesRecorded; i += 2)
             {
@@ -107,7 +109,7 @@ public sealed class SystemAudioMeter : IDisposable
         else return;
 
         if (count == 0) return;
-        Volatile.Write(ref session.Level, (float)Math.Sqrt(sumSquares / count));
+        Volatile.Write(ref session.Level, (float)Math.Min(1, Math.Sqrt(sumSquares / count)));
         Interlocked.Exchange(ref session.LastDataTicks, Environment.TickCount64);
     }
 

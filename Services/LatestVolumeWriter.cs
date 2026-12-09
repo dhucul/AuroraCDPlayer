@@ -5,18 +5,20 @@ internal sealed class LatestVolumeWriter(Func<double, int> write, int attempts =
 {
     private readonly object _gate = new();
     private double _desired;
+    private bool _watchForSessions;
     private long _version;
     private bool _running;
     private bool _disposed;
     private Task _completion = Task.CompletedTask;
     internal Task Completion { get { lock (_gate) return _completion; } }
 
-    public void Request(double volume)
+    public void Request(double volume, bool watchForSessions = false)
     {
         lock (_gate)
         {
             if (_disposed) return;
             _desired = Math.Clamp(volume, 0, 1);
+            _watchForSessions = watchForSessions;
             _version++;
             if (_running) return;
             _running = true;
@@ -31,6 +33,7 @@ internal sealed class LatestVolumeWriter(Func<double, int> write, int attempts =
         while (true)
         {
             double volume;
+            bool watchForSessions;
             lock (_gate)
             {
                 if (_disposed || (observed == _version && remaining == 0))
@@ -38,10 +41,11 @@ internal sealed class LatestVolumeWriter(Func<double, int> write, int attempts =
                     _running = false;
                     return;
                 }
-                if (observed != _version) { observed = _version; remaining = attempts; }
+                if (observed != _version) { observed = _version; remaining = Math.Max(1, attempts); }
                 volume = _desired;
+                watchForSessions = _watchForSessions;
             }
-            try { write(volume); }
+            try { if (write(volume) > 0 && !watchForSessions) remaining = 1; }
             catch { /* Disappearing Windows sessions are retried within the creation window. */ }
             remaining--;
             if (remaining > 0) await Task.Delay(delayMs).ConfigureAwait(false);

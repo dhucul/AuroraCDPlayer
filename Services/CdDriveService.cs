@@ -177,7 +177,7 @@ public sealed class CdDriveService : IDisposable
             Send($"set {_alias} time format tmsf");
 
             var count = ParseInteger(Query("status", "number of tracks"));
-            if (count <= 0) throw new InvalidOperationException("No tracks were found on this disc.");
+            if (count is < 1 or > 99) throw new InvalidOperationException("The drive returned an invalid track count.");
             _trackCount = count;
 
             var cdText = ReadCdText(driveRoot);
@@ -185,9 +185,12 @@ public sealed class CdDriveService : IDisposable
             var allAudio = true;
             for (var trackNumber = 1; trackNumber <= count; trackNumber++)
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 var trackType = Query("status", $"type track {trackNumber}");
                 allAudio &= trackType.Equals("audio", StringComparison.OrdinalIgnoreCase);
                 if (trackType.Equals("other", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!trackType.Equals("audio", StringComparison.OrdinalIgnoreCase))
+                    throw new IOException($"Could not identify the type of CD track {trackNumber}.");
 
                 var duration = ParseTrackDuration(Query("status", $"length track {trackNumber}"));
                 cdText.Titles.TryGetValue(trackNumber, out var title);
@@ -219,6 +222,7 @@ public sealed class CdDriveService : IDisposable
                 cdText.Availability,
                 toc)
             {
+                LookupToc = GetLookupToc(driveRoot, toc, tracks),
                 Metadata = new AlbumMetadata(cdText.DiscTitle, cdText.DiscArtist,
                     tracks.ToDictionary(track => track.Number, track => new AlbumTrack(
                         cdText.Titles.GetValueOrDefault(track.Number) ?? string.Empty,
@@ -231,6 +235,24 @@ public sealed class CdDriveService : IDisposable
             _driveRoot = null;
             throw;
         }
+    }
+
+    private static CdToc? GetLookupToc(string root, CdToc? physical, IReadOnlyList<TrackInfo> audio)
+    {
+        if (physical is null || audio.Count == 0) return null;
+        for (var i = 0; i < audio.Count; i++)
+            if (audio[i].Number != physical.FirstTrack + i) return null;
+        var lastAudio = audio[^1].Number;
+        if (lastAudio == physical.LastTrack) return physical;
+        if (lastAudio > physical.LastTrack) return null;
+
+        // CD Extra has an audio session followed by a data session.
+        var session = ReadTocDescriptor(root, 1);
+        if (session is not { Length: 12 } || session[2] != 1 || session[3] != 2 ||
+            session[6] != lastAudio + 1 || (session[5] & 4) == 0) return null;
+        var leadOut = physical.TrackOffsets[audio.Count] - 11400;
+        if (leadOut <= physical.TrackOffsets[audio.Count - 1]) return null;
+        return new CdToc(physical.FirstTrack, lastAudio, leadOut, physical.TrackOffsets.Take(audio.Count).ToArray());
     }
 
     /// <param name="stopBeforeTrack">
@@ -338,7 +360,8 @@ public sealed class CdDriveService : IDisposable
     public Task EjectAsync() => InvokeMciAsync(() =>
     {
         StopDigitalPlayback();
-        if (_opened) Send($"set {_alias} door open wait");
+        EnsureOpen();
+        Send($"set {_alias} door open wait");
     });
 
     /// <summary>Moves the resume point of a paused disc without restarting playback.</summary>
@@ -379,15 +402,10 @@ public sealed class CdDriveService : IDisposable
             var status = playback.GetStatus();
             return (status.Track, status.Position);
         }
-        var value = Query("status", "position");
-        var parts = value.Split(':');
-        if (parts.Length < 3) return (0, TimeSpan.Zero);
-
-        var track = ParseInteger(parts[0]);
-        var position = TimeSpan.FromMinutes(ParseInteger(parts[1])) +
-                       TimeSpan.FromSeconds(ParseInteger(parts[2])) +
-                       (parts.Length > 3 ? TimeSpan.FromSeconds(ParseInteger(parts[3]) / 75d) : TimeSpan.Zero);
-        return (track, position);
+        var parts = Query("status", "position").Split(':');
+        if (parts.Length != 4 || !int.TryParse(parts[0], out var track) || track is < 1 or > 99)
+            throw new IOException("Invalid CD track position.");
+        return (track, ParseMsf(parts.AsSpan(1)));
     }
 
     public Task CloseAsync() => InvokeMciAsync(CloseCore);
@@ -413,7 +431,7 @@ public sealed class CdDriveService : IDisposable
 
     private static string ToTmsf(int track, TimeSpan position)
     {
-        var totalFrames = Math.Max(0L, (long)Math.Floor(position.TotalSeconds * 75d));
+        var totalFrames = Math.Max(0L, (long)Math.Round(position.TotalSeconds * 75d, MidpointRounding.AwayFromZero));
         var minutes = totalFrames / (75 * 60);
         var seconds = totalFrames / 75 % 60;
         var frames = totalFrames % 75;
@@ -466,12 +484,16 @@ public sealed class CdDriveService : IDisposable
     private static TimeSpan ParseTrackDuration(string value)
     {
         var parts = value.Split(':');
-        if (parts.Length < 2) return TimeSpan.Zero;
-        var start = parts.Length >= 4 ? 1 : 0;
-        var minutes = ParseInteger(parts[start]);
-        var seconds = ParseInteger(parts.Length > start + 1 ? parts[start + 1] : "0");
-        var frames = ParseInteger(parts.Length > start + 2 ? parts[start + 2] : "0");
-        return TimeSpan.FromMinutes(minutes) + TimeSpan.FromSeconds(seconds) + TimeSpan.FromSeconds(frames / 75d);
+        return ParseMsf(parts.Length == 4 ? parts.AsSpan(1) : parts.AsSpan());
+    }
+
+    private static TimeSpan ParseMsf(ReadOnlySpan<string> parts)
+    {
+        if (parts.Length != 3 || !int.TryParse(parts[0], out var minutes) || minutes is < 0 or > 255 ||
+            !int.TryParse(parts[1], out var seconds) || seconds is < 0 or > 59 ||
+            !int.TryParse(parts[2], out var frames) || frames is < 0 or >= 75)
+            throw new IOException("The drive returned an invalid minute/second/frame time.");
+        return TimeSpan.FromSeconds(60 * minutes + seconds + frames / 75d);
     }
 
     /// <summary>
@@ -494,15 +516,16 @@ public sealed class CdDriveService : IDisposable
 
         // Length counts everything after itself, hence the two bytes back.
         var total = ((header[0] << 8) | header[1]) + 2;
-        if (total <= 4) return Array.Empty<byte>();
-        if (total > MaxTocTransfer) total = MaxTocTransfer;
+        if (total < 4 || total > MaxTocTransfer) return null;
+        if (total == 4) return header;
 
         var output = new byte[total];
         if (!DeviceIoControl(handle, IoctlCdromReadTocEx, input, input.Length,
                 output, output.Length, out var returned, IntPtr.Zero) || returned < 4)
             return null;
 
-        return output.AsSpan(0, Math.Min(returned, total)).ToArray();
+        if (returned != total || !output.AsSpan(0, 4).SequenceEqual(header)) return null;
+        return output;
     }
 
     internal static SafeFileHandle OpenReadDevice(string driveRoot) =>
@@ -521,7 +544,8 @@ public sealed class CdDriveService : IDisposable
 
         var firstTrack = descriptor[2];
         var lastTrack = descriptor[3];
-        if (firstTrack <= 0 || lastTrack < firstTrack) return null;
+        if (firstTrack <= 0 || lastTrack > 99 || lastTrack < firstTrack ||
+            descriptor.Length != 4 + (lastTrack - firstTrack + 2) * TocTrackDescriptorSize) return null;
 
         var offsetsByTrack = new Dictionary<int, int>();
         var leadOut = -1;
@@ -547,7 +571,7 @@ public sealed class CdDriveService : IDisposable
         if (offsets.Any(trackOffset => trackOffset < 0)) return null;
         for (var index = 1; index < offsets.Length; index++)
             if (offsets[index] <= offsets[index - 1]) return null;
-        if (leadOut <= offsets[^1]) return null;
+        if (leadOut <= offsets[^1] || leadOut > int.MaxValue - 150) return null;
 
         return new CdToc(firstTrack, lastTrack, leadOut, offsets);
     }
@@ -595,16 +619,25 @@ public sealed class CdDriveService : IDisposable
         var available = descriptor.Length;
         if (available <= 4) return result;
 
+        result.Availability = CdTextAvailability.Unavailable;
+        if ((available - 4) % CdTextPackSize != 0) return result;
+        var characterCodes = new Dictionary<int, byte>();
         var packs = new List<CdTextPack>();
         for (var offset = 4; offset + CdTextPackSize <= available; offset += CdTextPackSize)
         {
             var type = descriptor[offset];
+            if (type is >= 0x82 and <= 0x8F)
+                result.Availability = CdTextAvailability.NoUsableNames;
+            if (type == 0x8F && descriptor[offset + 1] == 0)
+                characterCodes[(descriptor[offset + 3] >> 4) & 7] = descriptor[offset + 4];
             if (type is not (0x80 or 0x81)) continue;
 
             var trackAndExtension = descriptor[offset + 1];
             if ((trackAndExtension & 0x80) != 0) continue;
 
             var track = trackAndExtension & 0x7F;
+            if (track > MaxCdTextTrack) continue;
+            result.Availability = CdTextAvailability.NoUsableNames;
             var sequence = descriptor[offset + 2];
             var flags = descriptor[offset + 3];
             var blockNumber = (flags >> 4) & 0x07;
@@ -613,6 +646,9 @@ public sealed class CdDriveService : IDisposable
                 unicode, descriptor.AsSpan(offset + 4, 12).ToArray()));
         }
 
+        packs.RemoveAll(pack => pack.Unicode
+            ? characterCodes.GetValueOrDefault(pack.BlockNumber) != 0x80
+            : characterCodes.GetValueOrDefault(pack.BlockNumber) > 1);
         var selectedBlock = packs.Any(pack => pack.BlockNumber == 0)
             ? 0
             : packs.Select(pack => pack.BlockNumber).DefaultIfEmpty(0).Min();
@@ -654,8 +690,9 @@ public sealed class CdDriveService : IDisposable
         {
             var track = pack.TrackNumber;
             var characters = pack.Unicode
-                ? DecodeUnicodePayload(pack.Payload)
-                : pack.Payload.Select(value => (char)value).ToArray();
+                ? DecodeJapanesePayload(pack.Payload)
+                : Encoding.Latin1.GetString(pack.Payload);
+            if (characters is null) return new Dictionary<int, string>();
 
             foreach (var character in characters)
             {
@@ -684,12 +721,22 @@ public sealed class CdDriveService : IDisposable
         return builders.ToDictionary(entry => entry.Key, entry => entry.Value.ToString());
     }
 
-    private static char[] DecodeUnicodePayload(byte[] payload)
+    private static string? DecodeJapanesePayload(byte[] payload)
     {
-        // MSB-first per the CD-Text spec, and cdrom.sys passes the lead-in bytes through
-        // untransformed. The WCHAR[6] in the Windows struct is a convenience declaration
-        // that reads as little-endian on x86 and byte-swaps every character.
-        return Encoding.BigEndianUnicode.GetChars(payload);
+        var encoding = CodePagesEncodingProvider.Instance.GetEncoding(932,
+            EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback)!;
+        var text = new StringBuilder(6);
+        for (var i = 0; i < payload.Length; i += 2)
+        {
+            if (payload[i] == 0 && payload[i + 1] == 0) text.Append('\0');
+            else if (payload[i] == 9 && payload[i + 1] == 9) text.Append(DoubleByteSameAsPrevious);
+            else
+            {
+                try { text.Append(encoding.GetString(payload, i, 2)); }
+                catch (DecoderFallbackException) { return null; }
+            }
+        }
+        return text.ToString();
     }
 
     /// <summary>
@@ -741,7 +788,12 @@ public sealed class CdDriveService : IDisposable
         }
         finally
         {
-            FaultAbandonedWork();
+            lock (_disposeGate)
+            {
+                _disposed = true;
+                FaultAbandonedWork();
+                _mciQueue.Dispose();
+            }
         }
     }
 
@@ -840,7 +892,6 @@ public sealed class CdDriveService : IDisposable
                 new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously), IsCleanup: true));
             _mciQueue.CompleteAdding();
         }
-        _ = Task.Run(() => { _mciThread.Join(); _mciQueue.Dispose(); });
     }
 
     public void Dispose()
@@ -881,27 +932,8 @@ public sealed class CdDriveService : IDisposable
             // The close command itself failed; the device is going away regardless.
         }
 
-        // Only reclaim the queue once the consumer is provably gone — disposing it out
-        // from under a live GetConsumingEnumerable is what makes that thread throw.
-        if (_mciThread.Join(ShutdownTimeout))
-        {
-            _mciQueue.Dispose();
-            return;
-        }
-
-        // The pump is still wedged on a drive command. Hand the wait off rather than
-        // abandoning the queue outright: a new CdDriveService is built for every disc
-        // load and every failed auto-load retry, so leaking one queue - and the MCI
-        // alias the thread still holds open - per attempt accumulates for the life of
-        // the process. The pump is a background thread, so this never keeps the app up.
-        var pendingThread = _mciThread;
-        var pendingQueue = _mciQueue;
-        _ = Task.Run(() =>
-        {
-            pendingThread.Join();
-            try { pendingQueue.Dispose(); }
-            catch { /* best-effort teardown */ }
-        });
+        // The pump releases its own queue when the final native call returns.
+        _mciThread.Join(ShutdownTimeout);
     }
 
     private sealed class CdTextData
@@ -951,7 +983,8 @@ public enum CdTextAvailability
 {
     NotOnDisc,
     Present,
-    Unavailable
+    Unavailable,
+    NoUsableNames
 }
 
 public sealed record CdDiscInfo(
@@ -962,6 +995,7 @@ public sealed record CdDiscInfo(
     CdTextAvailability CdText,
     CdToc? Toc)
 {
+    internal CdToc? LookupToc { get; init; }
     public AlbumMetadata? Metadata { get; init; }
     public bool HasCdText => CdText == CdTextAvailability.Present;
 
@@ -999,8 +1033,8 @@ public sealed record CdToc
             if (offsets[index] <= offsets[index - 1])
                 throw new ArgumentException("Track offsets must be strictly increasing.", nameof(trackOffsets));
 
-        if (leadOutOffset <= offsets[^1])
-            throw new ArgumentException("The lead-out must follow the final track.", nameof(leadOutOffset));
+        if (leadOutOffset <= offsets[^1] || leadOutOffset > int.MaxValue - 150)
+            throw new ArgumentException("The lead-out must follow the final track and allow conversion to absolute frames.", nameof(leadOutOffset));
 
         FirstTrack = firstTrack;
         LastTrack = lastTrack;

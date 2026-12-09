@@ -1,7 +1,7 @@
 # Aurora CD Player
 
 Aurora is a modern Windows desktop audio player built with WPF and .NET 8. The
-current release is version 1.0.10.
+current release is version 1.0.11.
 
 ## Features
 
@@ -54,12 +54,12 @@ track list appears immediately as numbered tracks, and titles replace them a mom
 later if the disc is known. Playback never waits for metadata, and each network request
 has an eight-second timeout. If every lookup fails, the numbered tracks remain.
 
-Online lookup runs only for discs without CD-Text. It sends the disc geometry needed to
+Online lookup runs when CD-Text leaves gaps and the drive supplies usable lookup geometry. It sends the disc geometry needed to
 identify the album; it does not send audio or personal information.
 
 ## Run from source
 
-Install the .NET 8 SDK or newer, then run:
+Install the .NET 8 Windows Desktop runtime and .NET SDK 9.0.200 or newer for the SLNX commands, then run:
 
 ```powershell
 dotnet restore AuroraCDPlayer.slnx

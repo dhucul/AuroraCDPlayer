@@ -5,27 +5,29 @@ public sealed record MetadataResult(AlbumMetadata Album, string Source);
 /// <summary>Fills missing fields in priority order, preserving the disc's own text.</summary>
 public static class CdMetadataLookup
 {
-    private static readonly (string Label, Func<CdToc, Task<AlbumMetadata?>> Lookup)[] Providers =
-    {
-        ("MUSICBRAINZ", MusicBrainzService.LookupAsync),
-        ("MUSICBRAINZ", MusicBrainzService.LookupFuzzyAsync),
-        ("GNUDB", GnuDbService.LookupAsync),
-    };
-
     public static Task<MetadataResult?> LookupAsync(CdToc toc) =>
-        LookupAsync(toc, null, Enumerable.Range(toc.FirstTrack, toc.TrackOffsets.Count).ToArray(), Providers);
+        LookupAsync(toc, null, Enumerable.Range(toc.FirstTrack, toc.TrackOffsets.Count).ToArray());
 
     public static Task<MetadataResult?> LookupAsync(CdToc toc, AlbumMetadata? seed, IReadOnlyList<int> tracks) =>
-        LookupAsync(toc, seed, tracks, Providers);
+        LookupAsync(toc, seed, tracks, CancellationToken.None);
+
+    internal static Task<MetadataResult?> LookupAsync(CdToc toc, AlbumMetadata? seed,
+        IReadOnlyList<int> tracks, CancellationToken cancellation) =>
+        LookupAsync(toc, seed, tracks, [
+            ("MUSICBRAINZ", t => MusicBrainzService.LookupAsync(t, cancellation)),
+            ("MUSICBRAINZ", t => MusicBrainzService.LookupFuzzyAsync(t, cancellation)),
+            ("GNUDB", t => GnuDbService.LookupAsync(t, cancellation))
+        ], cancellation);
 
     internal static async Task<MetadataResult?> LookupAsync(CdToc toc, AlbumMetadata? seed,
         IReadOnlyList<int> expectedTracks,
-        IEnumerable<(string Label, Func<CdToc, Task<AlbumMetadata?>> Lookup)> providers)
+        IEnumerable<(string Label, Func<CdToc, Task<AlbumMetadata?>> Lookup)> providers, CancellationToken cancellation = default)
     {
         var merged = seed ?? new AlbumMetadata(null, null, new Dictionary<int, AlbumTrack>());
         var sources = new List<string>();
         foreach (var (label, lookup) in providers)
         {
+            cancellation.ThrowIfCancellationRequested();
             if (IsComplete(merged, expectedTracks)) break;
             var album = await lookup(toc).ConfigureAwait(false);
             if (album is null) continue;

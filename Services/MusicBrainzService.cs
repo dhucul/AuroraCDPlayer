@@ -14,7 +14,7 @@ namespace AuroraCDPlayer.Services;
 public static class MusicBrainzService
 {
     // MusicBrainz answers 403 without a User-Agent that identifies the application.
-    private const string UserAgent = "AuroraCDPlayer/1.0.10 ( https://github.com/dhucul/AuroraCDPlayer )";
+    private const string UserAgent = "AuroraCDPlayer/1.0.11 ( https://github.com/dhucul/AuroraCDPlayer )";
 
     /// <summary>Bounded so a black-holed connection cannot leave the lookup hanging.</summary>
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(8);
@@ -25,21 +25,21 @@ public static class MusicBrainzService
 
     private static HttpClient CreateClient()
     {
-        var client = new HttpClient { Timeout = RequestTimeout };
+        var client = new HttpClient { Timeout = RequestTimeout, MaxResponseContentBufferSize = 4 * 1024 * 1024 };
         client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
         return client;
     }
 
-    private static async Task<HttpResponseMessage> GetRateLimitedAsync(string url)
+    private static async Task<HttpResponseMessage> GetRateLimitedAsync(string url, CancellationToken cancellation)
     {
-        await RequestGate.WaitAsync().ConfigureAwait(false);
+        await RequestGate.WaitAsync(cancellation).ConfigureAwait(false);
         try
         {
             var delay = _nextRequestUtc - DateTimeOffset.UtcNow;
             if (delay > TimeSpan.Zero)
-                await Task.Delay(delay).ConfigureAwait(false);
+                await Task.Delay(delay, cancellation).ConfigureAwait(false);
 
-            return await Http.GetAsync(url).ConfigureAwait(false);
+            return await Http.GetAsync(url, cancellation).ConfigureAwait(false);
         }
         finally
         {
@@ -82,7 +82,9 @@ public static class MusicBrainzService
     /// Returns null when offline, when the disc is unknown, or on any error - all of which
     /// are ordinary outcomes here, not faults worth reporting as such.
     /// </summary>
-    public static async Task<AlbumMetadata?> LookupAsync(CdToc toc)
+    public static Task<AlbumMetadata?> LookupAsync(CdToc toc) => LookupAsync(toc, CancellationToken.None);
+
+    internal static async Task<AlbumMetadata?> LookupAsync(CdToc toc, CancellationToken cancellation)
     {
         try
         {
@@ -97,7 +99,7 @@ public static class MusicBrainzService
             // only proves an adapter is up, so the timeout is what bounds the real wait.
             if (!NetworkInterface.GetIsNetworkAvailable()) return null;
 
-            using var response = await GetRateLimitedAsync(url).ConfigureAwait(false);
+            using var response = await GetRateLimitedAsync(url, cancellation).ConfigureAwait(false);
             // 404 is the normal answer for a disc nobody has submitted.
             if (!response.IsSuccessStatusCode) return null;
 
@@ -128,7 +130,9 @@ public static class MusicBrainzService
     /// The medium is then chosen by track count, since these releases do not carry our disc id.
     /// Same null-on-anything contract as <see cref="LookupAsync"/>.
     /// </summary>
-    public static async Task<AlbumMetadata?> LookupFuzzyAsync(CdToc toc)
+    public static Task<AlbumMetadata?> LookupFuzzyAsync(CdToc toc) => LookupFuzzyAsync(toc, CancellationToken.None);
+
+    internal static async Task<AlbumMetadata?> LookupFuzzyAsync(CdToc toc, CancellationToken cancellation)
     {
         const int lbaToFrameOffset = 150;   // the same 2-second pre-gap ComputeDiscId measures from
 
@@ -148,7 +152,7 @@ public static class MusicBrainzService
 
             if (!NetworkInterface.GetIsNetworkAvailable()) return null;
 
-            using var response = await GetRateLimitedAsync(url).ConfigureAwait(false);
+            using var response = await GetRateLimitedAsync(url, cancellation).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode) return null;
 
             var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
@@ -204,7 +208,7 @@ public static class MusicBrainzService
             foreach (var medium in media.EnumerateArray())
             {
                 // A release can span several discs; take the one this disc actually is.
-                if (!MediumMatchesDisc(medium, discId)) continue;
+                if (discId.Length == 0 || !MediumMatchesDisc(medium, discId)) continue;
                 ReadTracks(medium, tracks);
                 break;
             }
@@ -244,12 +248,12 @@ public static class MusicBrainzService
         foreach (var track in list.EnumerateArray())
         {
             if (!track.TryGetProperty("position", out var position) ||
-                position.ValueKind != JsonValueKind.Number)
+                position.ValueKind != JsonValueKind.Number || !position.TryGetInt32(out var number) || number is < 1 or > 99)
                 continue;
 
             var title = GetString(track, "title");
             if (string.IsNullOrWhiteSpace(title)) continue;
-            tracks[position.GetInt32()] = new AlbumTrack(title, GetArtistCredit(track));
+            tracks[number] = new AlbumTrack(title, GetArtistCredit(track));
         }
     }
 
